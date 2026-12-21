@@ -80,14 +80,15 @@ proc flatten(acc: var seq[Cursor]; n: Cursor) =
   else:
     acc.add n
 
-proc flatKids(n: Cursor): seq[Cursor] =
+proc flatKids*(n: Cursor): seq[Cursor] =
   result = @[]
   for x in kids(n): flatten(result, x)
 
-proc collectDefs(t: var TvDup; n: Cursor) =
+proc collectDefs*(acc: var HashSet[SymId]; n: Cursor) =
+  ## Every symbol `n` declares.
   for x in kids(n):
-    if x.kind == SymbolDef: t.inputDefs.incl x.symId
-    elif x.kind == TagLit: t.collectDefs(x)
+    if x.kind == SymbolDef: acc.incl x.symId
+    elif x.kind == TagLit: collectDefs(acc, x)
 
 proc isTempDecl(t: TvDup; n: Cursor): bool =
   if n.isTag("cursor") or n.isTag("var") or n.isTag("let"):
@@ -197,7 +198,7 @@ proc injected(t: var TvDup; n: Cursor): bool =
   else:
     result = false
 
-proc show(n: Cursor): string =
+proc show*(n: Cursor): string =
   if n.cursorIsNil: return "<nothing>"
   result = toString(n).replace("\n", " ")
   var r = ""
@@ -578,7 +579,7 @@ proc rawSame(t: var TvDup; a, b: Cursor; where: var Cursor): bool =
 
 # ---------------------------------------------------------------- ownership
 
-proc eqTree(a, b: Cursor): bool =
+proc eqTree*(a, b: Cursor): bool =
   ## Structural equality, line information ignored.
   if a.kind != b.kind: return false
   case a.kind
@@ -821,7 +822,7 @@ proc checkModule*(t: var TvDup; inputFile, outputFile: string) =
   let a = t.p.loadFile(inputFile)
   let b = t.p.loadFile(outputFile)
   t.inputDefs = initHashSet[SymId]()
-  t.collectDefs(a)
+  collectDefs(t.inputDefs, a)
   t.subst = initTable[SymId, Cursor]()
   t.addrOf = initTable[SymId, Cursor]()
   t.newInit = initTable[SymId, Cursor]()

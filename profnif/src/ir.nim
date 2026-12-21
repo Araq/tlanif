@@ -165,9 +165,10 @@ proc openProgram*(mainFile: string; extraDirs: seq[string]): Program =
   var name = extractFilename(mainFile)
   if name.endsWith(".s.nif"): name.setLen name.len - ".s.nif".len
   result.dirs.add dir
-  for d in extraDirs: result.dirs.add d
+  # the stdlib cache the module was built with comes before other variants
   let sc = stdcacheFromBuild(dir, name)
   if sc.len > 0: result.dirs.add sc
+  for d in extraDirs: result.dirs.add d
   result.main = result.loadFile(mainFile)
   if not result.main.isTag("stmts"): fatal "not a module: " & mainFile
   result.mainSuffix = name

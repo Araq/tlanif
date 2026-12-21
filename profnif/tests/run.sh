@@ -96,7 +96,7 @@ if NIMONY_PASS_DUMP="$tvdump" "$NIMONY" c --nimcache:"$WORK/nc-owners" examples/
   tvmain="${b%.build.nif}.s.nif"
   suffix=$(basename "${b%.build.nif}")
   if bin/profcheck --tv "$tvmain" "$tvdump"/*.destroyer.nif > "$WORK/tv.log" 2>&1; then
-    echo "ok   destroyer and duplifier validated: $(tail -2 "$WORK/tv.log" | sed "s/^profcheck: //" | paste -sd ";" - | sed "s/;/; /")"
+    echo "ok   destroyer, duplifier and eraiser validated: $(tail -3 "$WORK/tv.log" | sed "s/^profcheck: //" | paste -sd ";" - | sed "s/;/; /g")"
   else
     fail "destroyer validation of examples/tv/owners.nim:"
     cat "$WORK/tv.log"
@@ -148,6 +148,51 @@ if NIMONY_PASS_DUMP="$tvdump" "$NIMONY" c --nimcache:"$WORK/nc-owners" examples/
   dupmutant swapped 's/(a\.0\S* )`tmp\.0/$1`tmp.X/; s/(b\.0\S* )`tmp\.1/$1`tmp.0/; s/`tmp\.X/`tmp.1/' 'not the input with hook calls'
 else
   fail "examples/tv/owners.nim does not compile"
+fi
+
+# translation validation of the eraiser: a clean run, then mutated outputs
+erdump="$WORK/er-dump"
+mkdir -p "$erdump"
+if NIMONY_PASS_DUMP="$erdump" "$NIMONY" c --nimcache:"$WORK/nc-raises" examples/tv/raises.nim > "$WORK/raises.log" 2>&1; then
+  b=$(ls "$WORK"/nc-raises/*.build.nif | head -1)
+  ermain="${b%.build.nif}.s.nif"
+  ersuffix=$(basename "${b%.build.nif}")
+  if bin/profcheck --tv "$ermain" "$erdump"/*.destroyer.nif > "$WORK/er.log" 2>&1; then
+    echo "ok   eraiser validated: $(tail -1 "$WORK/er.log" | sed "s/^profcheck: eraiser: //")"
+  else
+    fail "eraiser validation of examples/tv/raises.nim:"
+    cat "$WORK/er.log"
+  fi
+  # ermutant NAME PERL-SUBSTITUTION EXPECTED-MESSAGE: a mutated eraiser output
+  ermutant() {
+    d="$WORK/er-$1"
+    mkdir -p "$d"
+    cp "$erdump/$ersuffix.lambdalift.nif" "$erdump/$ersuffix.duplifier.nif" \
+       "$erdump/$ersuffix.destroyer.nif" "$d/"
+    perl -0pe "$2" "$erdump/$ersuffix.eraiser.nif" > "$d/$ersuffix.eraiser.nif"
+    if cmp -s "$erdump/$ersuffix.eraiser.nif" "$d/$ersuffix.eraiser.nif"; then
+      fail "eraiser mutant $1 did not change the output"
+    elif bin/profcheck --tv "$ermain" "$d/$ersuffix.destroyer.nif" > "$d/log" 2>&1; then
+      fail "eraiser mutant $1 was accepted"
+    elif grep -q -- "$3" "$d/log"; then
+      echo "ok   eraiser mutant $1: $(grep -m1 -- "$3" "$d/log" | sed 's/.*Error: eraiser: //')"
+    else
+      fail "eraiser mutant $1 rejected for another reason:"
+      cat "$d/log"
+    fi
+  }
+  ermutant nocheck 's/\(ite\S*\s*\(tupat a\.0 0\)\s*\(stmts\s*\(asgn\s*\(tupat result\.1 0\)\s*\(tupat a\.0 0\)\)\s*\(ret result\.1\)\)\.\)//' 'is not followed by its check'
+  ermutant wrongcode 's/(\(tupat result\.1 0\)\s*)\(tupat a\.0 0\)/$1Success.0.sysvq0asl/' 'does not leave the routine with its code'
+  ermutant noinit 's/\(asgn\S*\s*\(tupat result\.1 0\)Success\.0\.sysvq0asl\)//' 'does not follow `result`.s declaration'
+  ermutant noproject 's/\(tupat~2 a\.0 1\)/a.0/' 'not the input with its exceptions lowered'
+  ermutant nobind 's/\(asgn e\.0\s*\(tupat `canRaise\.2 0\)\)//' 'is not handed to the `except`'
+  ermutant tohandler 's/\(jmp `exlab\.0\)/(jmp `exend.1)/' 'does not go to the `except` that catches it'
+  ermutant nofin 's/(\(tupat result\.3 1\)1\S*\))\s*\(always.*?\n(\s*\(ret result\.3\)\))/$1\n$2/s' 'a `finally` body is missing'
+  ermutant nosave 's/\(asgn exc\.0\.sysvq0asl\s*\(nil\)\)//' 'the error in flight is not saved'
+  ermutant finbody 's/"cleanup"/"cleanuq"/' 'not the input with its exceptions lowered'
+  ermutant hoisted 's/(\(ite\n\s*\(lt\S*\n\s*\(i\S* 64\)10\@.*?\)\.\@B\)\n)(\s*\(var\S* :`canRaise\.0.*?)(\n\s*\(asgn\S*\n\s*\(tupat result\.3 1\)\n\s*\(tupat\S* `canRaise\.0 1\))/$2\n$1$3/s' 'does not belong to the statement after it'
+else
+  fail "examples/tv/raises.nim does not compile"
 fi
 
 if [ $fails -ne 0 ]; then

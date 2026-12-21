@@ -36,7 +36,7 @@ Both exit with 1 and report `file(line, col) Error: ...` for every
 obligation without an accepted proof. `profnif --trace:vc.N` prints the
 search for one obligation.
 
-## Translation validation (M2, M3 started)
+## Translation validation (M2, M3 in progress)
 
 `profcheck --tv` checks runs of hexer's destroyer. nimony writes the input
 and output of every hexer pass when `NIMONY_PASS_DUMP` names a directory:
@@ -78,6 +78,28 @@ locals the input does not declare (its temps).
 
 `.nodestroy` routines (hooks among them), generic routines and templates
 are left alone by the duplifier and by the move check.
+
+When `<module>.lambdalift.nif` is next to it, the run of the eraiser is
+checked as well (`src/tveraiser.nim`). The eraiser does two things, and so
+does the check:
+
+- **The value half, by erasure.** A raising call (one to a `.raises`
+  routine or proc type) becomes a temp of type `(tuple ErrorCode T)` with a
+  check after it, and the call is `tmp[1]` where it stood. A local
+  initialized by a raising call, and `result` in a `.raises` routine, hold
+  the success tuple, so their uses are `x[1]`; `result[0] = Success`
+  follows `result`'s declaration. A hoisted call runs before the rest of its
+  statement, so nothing evaluated before it may be a call, and it may not
+  come from a branch or a loop.
+- **The control half, against the exception semantics.** The checker builds
+  its own stack of `try` frames from the input and derives from it what
+  every way out must do. An error (a written `raise` or a failing call's
+  check) assigns its code to the catching `except`'s binding, runs every
+  `finally` it leaves, innermost first and with the error in flight saved
+  around them, and jumps to the handler or leaves the routine with the code.
+  `return` and `jmp` run the `finally` bodies of the `try` regions they
+  leave. Each `finally` copy is checked against the input's `finally`, with
+  its locals and labels renamed, under the frames outside its `try`.
 
 ## Specifications
 

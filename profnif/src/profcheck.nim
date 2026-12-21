@@ -14,14 +14,15 @@
 
 import std / [syncio, cmdline, strutils, tables]
 import std / os
-import terms, ir, vcgen, vcfile, kernel, tvdestroy, tvdup
+import terms, ir, vcgen, vcfile, kernel, tvdestroy, tvdup, tveraiser
 
 proc usage() {.noreturn.} =
   quit """usage: profcheck [--path:DIR]* [--srcdir:DIR]* module.s.nif [module.cert.nif]
        profcheck --tv [--path:DIR]* main.s.nif DUMP/m.destroyer.nif...
   --tv  validates runs of the destroyer: each `m.destroyer.nif` against the
-        `m.duplifier.nif` next to it, and of the duplifier, against
-        `m.eraiser.nif`, as NIMONY_PASS_DUMP=DUMP writes them"""
+        `m.duplifier.nif` next to it, of the duplifier, against
+        `m.eraiser.nif`, and of the eraiser, against `m.lambdalift.nif`,
+        as NIMONY_PASS_DUMP=DUMP writes them"""
 
 proc validate(paths, files: seq[string]) =
   var t = Tv(p: openProgram(files[0], paths))
@@ -43,13 +44,29 @@ proc validate(paths, files: seq[string]) =
     if fileExists(base & ".eraiser.nif") and fileExists(base & ".duplifier.nif"):
       d.checkModule(base & ".eraiser.nif", base & ".duplifier.nif")
       inc dupModules
+  var r = TvRaise(p: openProgram(files[0], paths))
+  var raiseModules = 0
+  for i in 1 ..< files.len:
+    let base = files[i].substr(0, files[i].len - len(".destroyer.nif") - 1)
+    if fileExists(base & ".lambdalift.nif") and fileExists(base & ".eraiser.nif"):
+      r.preload(base & ".lambdalift.nif")
+  for i in 1 ..< files.len:
+    let base = files[i].substr(0, files[i].len - len(".destroyer.nif") - 1)
+    if fileExists(base & ".lambdalift.nif") and fileExists(base & ".eraiser.nif"):
+      r.checkModule(base & ".lambdalift.nif", base & ".eraiser.nif")
+      inc raiseModules
   for e in t.errors: echo e
   for e in d.errors: echo e
+  for e in r.errors: echo e
   echo "profcheck: destroyer: ", files.len - 1, " modules, ", t.routines, " routines, ",
        t.destroys, " destroys checked, ", t.errors.len, " errors"
   echo "profcheck: duplifier: ", dupModules, " modules, ", d.temps, " temps and ",
        d.hooks, " hook calls undone, ", d.moves, " moves checked, ", d.errors.len, " errors"
-  if t.errors.len + d.errors.len > 0: quit 1
+  echo "profcheck: eraiser: ", raiseModules, " modules, ", r.routines, " routines (",
+       r.lowered, " lowered before), ",
+       r.checks, " checks, ", r.raises, " ways out, ", r.tries, " tries and ",
+       r.fins, " finally copies checked, ", r.errors.len, " errors"
+  if t.errors.len + d.errors.len + r.errors.len > 0: quit 1
 
 proc main() =
   var files: seq[string] = @[]
