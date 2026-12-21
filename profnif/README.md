@@ -36,7 +36,7 @@ Both exit with 1 and report `file(line, col) Error: ...` for every
 obligation without an accepted proof. `profnif --trace:vc.N` prints the
 search for one obligation.
 
-## Translation validation (M2, started)
+## Translation validation (M2, M3 started)
 
 `profcheck --tv` checks runs of hexer's destroyer. nimony writes the input
 and output of every hexer pass when `NIMONY_PASS_DUMP` names a directory:
@@ -52,6 +52,17 @@ and every owned local must be destroyed exactly once on every path and not
 used afterwards. Which types own something is decided from the types, not
 taken from the destroyer. `tests/tvsuite.sh FILES` runs this over a test
 suite.
+
+When `<module>.eraiser.nif` is next to it, the run of the duplifier is checked
+too, without hints from the compiler: what it added is told by the hooks'
+names (`=dup…`, `=wasMoved…`, `=destroy…`, `=copy…`, `=sink…`) and by which
+locals the input does not declare (its temps). Putting every temp's value
+back at its use, turning hook calls back into the input's magics or plain
+assignments, and undoing the `newobj`/`newref` lowering must give the input.
+After a `=wasMoved` the duplifier inserted, the location is not read until it
+gets a new value. Not checked yet: that a dropped `=dup`/`=destroy` was on a
+type without hooks, and that every value put into an owning position is
+fresh, a `=dup`, or moved out of its location; both need expression types.
 
 ## Specifications
 

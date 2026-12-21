@@ -27,6 +27,8 @@ else
   echo "errors $f" > "$d/result"
 fi
 # the dumps are large; keep them only when something failed
-case "$(cat "$d/result")" in
-  ok*) rm -rf "$d/dump" "$d/nc" ;;
-esac
+if [ -z "${KEEP:-}" ]; then
+  case "$(cat "$d/result")" in
+    ok*) rm -rf "$d/dump" "$d/nc" ;;
+  esac
+fi

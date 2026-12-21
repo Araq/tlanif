@@ -4,15 +4,16 @@
 #
 #   tests/tvsuite.sh ../../nimony/tests/nimony/arc/*.nim
 #
-# WORK keeps a directory per program (dumps only for failures), JOBS sets
-# the parallelism.
+# WORK keeps a directory per program (dumps only for failures, or for all
+# with KEEP=1), JOBS sets the parallelism.
 set -u
 cd "$(dirname "$0")/.."
 NIMONY=${NIMONY:-../../nimony/bin/nimony}
 WORK=${WORK:-${TMPDIR:-/tmp}/profnif-tvsuite}
 JOBS=${JOBS:-8}
 PROFCHECK="$PWD/bin/profcheck"
-export NIMONY WORK PROFCHECK
+KEEP=${KEEP:-}
+export NIMONY WORK PROFCHECK KEEP
 mkdir -p "$WORK"
 [ $# -gt 0 ] || { echo "usage: tests/tvsuite.sh FILE.nim..."; exit 2; }
 # the first program fills the shared stdlib cache, so the stdlib's runs of

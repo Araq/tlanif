@@ -13,13 +13,15 @@
 ## every obligation has a proof that checks.
 
 import std / [syncio, cmdline, strutils, tables]
-import terms, ir, vcgen, vcfile, kernel, tvdestroy
+import std / os
+import terms, ir, vcgen, vcfile, kernel, tvdestroy, tvdup
 
 proc usage() {.noreturn.} =
   quit """usage: profcheck [--path:DIR]* [--srcdir:DIR]* module.s.nif [module.cert.nif]
        profcheck --tv [--path:DIR]* main.s.nif DUMP/m.destroyer.nif...
   --tv  validates runs of the destroyer: each `m.destroyer.nif` against the
-        `m.duplifier.nif` next to it, as NIMONY_PASS_DUMP=DUMP writes them"""
+        `m.duplifier.nif` next to it, and of the duplifier, against
+        `m.eraiser.nif`, as NIMONY_PASS_DUMP=DUMP writes them"""
 
 proc validate(paths, files: seq[string]) =
   var t = Tv(p: openProgram(files[0], paths))
@@ -34,10 +36,20 @@ proc validate(paths, files: seq[string]) =
   for s in t.missing:
     t.errors.add "Error: destroyer: cannot find the declaration of type `" &
                  t.p.symName(s) & "`; pass the directory of its module with --path"
+  var d = TvDup(p: openProgram(files[0], paths))
+  var dupModules = 0
+  for i in 1 ..< files.len:
+    let base = files[i].substr(0, files[i].len - len(".destroyer.nif") - 1)
+    if fileExists(base & ".eraiser.nif") and fileExists(base & ".duplifier.nif"):
+      d.checkModule(base & ".eraiser.nif", base & ".duplifier.nif")
+      inc dupModules
   for e in t.errors: echo e
+  for e in d.errors: echo e
   echo "profcheck: destroyer: ", files.len - 1, " modules, ", t.routines, " routines, ",
        t.destroys, " destroys checked, ", t.errors.len, " errors"
-  if t.errors.len > 0: quit 1
+  echo "profcheck: duplifier: ", dupModules, " modules, ", d.temps, " temps and ",
+       d.hooks, " hook calls undone, ", d.errors.len, " errors"
+  if t.errors.len + d.errors.len > 0: quit 1
 
 proc main() =
   var files: seq[string] = @[]

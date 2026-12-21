@@ -96,7 +96,7 @@ if NIMONY_PASS_DUMP="$tvdump" "$NIMONY" c --nimcache:"$WORK/nc-owners" examples/
   tvmain="${b%.build.nif}.s.nif"
   suffix=$(basename "${b%.build.nif}")
   if bin/profcheck --tv "$tvmain" "$tvdump"/*.destroyer.nif > "$WORK/tv.log" 2>&1; then
-    echo "ok   destroyer validated: $(tail -1 "$WORK/tv.log")"
+    echo "ok   destroyer and duplifier validated: $(tail -2 "$WORK/tv.log" | sed "s/^profcheck: //" | paste -sd ";" - | sed "s/;/; /")"
   else
     fail "destroyer validation of examples/tv/owners.nim:"
     cat "$WORK/tv.log"
@@ -124,6 +124,26 @@ if NIMONY_PASS_DUMP="$tvdump" "$NIMONY" c --nimcache:"$WORK/nc-owners" examples/
   tvmutant early 's/(\(let\S* :`x\.0 )(.*?)(\(call =destroy\S* s\.\d+\))/$3$1$2/s' '`s` is used after its destroy'
   tvmutant hook 's/\(call =destroy\S* b\.(\d+)\)/(call =destroy.2.sysvq0asl b.$1)/' 'its type.s hook is'
   tvmutant erasure 's/"abc"/"abd"/' 'differs from the input'
+  # dupmutant NAME PERL-SUBSTITUTION EXPECTED-MESSAGE: a mutated duplifier output
+  dupmutant() {
+    d="$WORK/dup-$1"
+    mkdir -p "$d"
+    cp "$tvdump/$suffix.eraiser.nif" "$tvdump/$suffix.destroyer.nif" "$d/"
+    perl -0pe "$2" "$tvdump/$suffix.duplifier.nif" > "$d/$suffix.duplifier.nif"
+    if cmp -s "$tvdump/$suffix.duplifier.nif" "$d/$suffix.duplifier.nif"; then
+      fail "duplifier mutant $1 did not change the output"
+    elif bin/profcheck --tv "$tvmain" "$d/$suffix.destroyer.nif" > "$d/log" 2>&1; then
+      fail "duplifier mutant $1 was accepted"
+    elif grep -q -- "$3" "$d/log"; then
+      echo "ok   duplifier mutant $1: $(grep -m1 -- "$3" "$d/log" | sed 's/.*Error: //')"
+    else
+      fail "duplifier mutant $1 rejected for another reason:"
+      cat "$d/log"
+    fi
+  }
+  dupmutant erasure 's/"abc"/"abd"/' 'not the input with hook calls'
+  dupmutant early 's/(\(cursor\S* :`tmp\.0 [^\n]*\n)(\s*\(call\S* =wasMoved\S*\s*\(haddr\S* `x\.2\S*\)\))/$2\n$1/' 'is read after its `=wasMoved`'
+  dupmutant swapped 's/(a\.0\S* )`tmp\.0/$1`tmp.X/; s/(b\.0\S* )`tmp\.1/$1`tmp.0/; s/`tmp\.X/`tmp.1/' 'not the input with hook calls'
 else
   fail "examples/tv/owners.nim does not compile"
 fi
