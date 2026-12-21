@@ -13,21 +13,42 @@
 ## every obligation has a proof that checks.
 
 import std / [syncio, cmdline, strutils, tables]
-import terms, ir, vcgen, vcfile, kernel
+import terms, ir, vcgen, vcfile, kernel, tvdestroy
 
 proc usage() {.noreturn.} =
-  quit """usage: profcheck [--path:DIR]* [--srcdir:DIR]* module.s.nif [module.cert.nif]"""
+  quit """usage: profcheck [--path:DIR]* [--srcdir:DIR]* module.s.nif [module.cert.nif]
+       profcheck --tv [--path:DIR]* main.s.nif DUMP/m.destroyer.nif...
+  --tv  validates runs of the destroyer: each `m.destroyer.nif` against the
+        `m.duplifier.nif` next to it, as NIMONY_PASS_DUMP=DUMP writes them"""
+
+proc validate(paths, files: seq[string]) =
+  var t = Tv(p: openProgram(files[0], paths))
+  for i in 1 ..< files.len:
+    let outFile = files[i]
+    if not outFile.endsWith(".destroyer.nif"): usage()
+    let inFile = outFile.substr(0, outFile.len - len(".destroyer.nif") - 1) & ".duplifier.nif"
+    t.checkModule(inFile, outFile)
+  for e in t.errors: echo e
+  echo "profcheck: destroyer: ", files.len - 1, " modules, ", t.routines, " routines, ",
+       t.destroys, " destroys checked, ", t.errors.len, " errors"
+  if t.errors.len > 0: quit 1
 
 proc main() =
   var files: seq[string] = @[]
   var paths: seq[string] = @[]
   var srcDirs: seq[string] = @[]
+  var tv = false
   for i in 1 .. paramCount():
     let a = paramStr(i)
-    if a.startsWith("--path:"): paths.add a.substr(7)
+    if a == "--tv": tv = true
+    elif a.startsWith("--path:"): paths.add a.substr(7)
     elif a.startsWith("--srcdir:"): srcDirs.add a.substr(9)
     elif a.startsWith("-"): usage()
     else: files.add a
+  if tv:
+    if files.len < 2: usage()
+    validate(paths, files)
+    return
   if files.len == 0 or files.len > 2: usage()
   if srcDirs.len == 0: srcDirs.add ""
   let input = files[0]

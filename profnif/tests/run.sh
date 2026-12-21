@@ -88,6 +88,46 @@ else
   echo "ok   missing proof: $(grep -m1 Error "$WORK/missing.log")"
 fi
 
+# translation validation of the destroyer: a clean run, then mutated outputs
+tvdump="$WORK/tv-dump"
+mkdir -p "$tvdump"
+if NIMONY_PASS_DUMP="$tvdump" "$NIMONY" c --nimcache:"$WORK/nc-owners" examples/tv/owners.nim > "$WORK/owners.log" 2>&1; then
+  b=$(ls "$WORK"/nc-owners/*.build.nif | head -1)
+  tvmain="${b%.build.nif}.s.nif"
+  suffix=$(basename "${b%.build.nif}")
+  if bin/profcheck --tv "$tvmain" "$tvdump"/*.destroyer.nif > "$WORK/tv.log" 2>&1; then
+    echo "ok   destroyer validated: $(tail -1 "$WORK/tv.log")"
+  else
+    fail "destroyer validation of examples/tv/owners.nim:"
+    cat "$WORK/tv.log"
+  fi
+  # tvmutant NAME PERL-SUBSTITUTION EXPECTED-MESSAGE
+  tvmutant() {
+    d="$WORK/tv-$1"
+    mkdir -p "$d"
+    cp "$tvdump/$suffix.duplifier.nif" "$d/"
+    perl -0pe "$2" "$tvdump/$suffix.destroyer.nif" > "$d/$suffix.destroyer.nif"
+    if cmp -s "$tvdump/$suffix.destroyer.nif" "$d/$suffix.destroyer.nif"; then
+      fail "destroyer mutant $1 did not change the output"
+    elif bin/profcheck --tv "$tvmain" "$d/$suffix.destroyer.nif" > "$d/log" 2>&1; then
+      fail "destroyer mutant $1 was accepted"
+    elif grep -q -- "$3" "$d/log"; then
+      echo "ok   destroyer mutant $1: $(grep -m1 -- "$3" "$d/log" | sed 's/.*Error: //')"
+    else
+      fail "destroyer mutant $1 rejected for another reason:"
+      cat "$d/log"
+    fi
+  }
+  tvmutant leak 's/\(call =destroy\S* s\.\d+\)//' '`s` is not destroyed before it leaves the routine'
+  tvmutant double 's/(\(call =destroy\S* b\.\d+\))/$1$1/' '`b` is destroyed twice'
+  tvmutant branch 's/\(call =destroy\S* c\.\d+\)//' '`c` is not destroyed at the end of its scope'
+  tvmutant early 's/(\(let\S* :`x\.0 )(.*?)(\(call =destroy\S* s\.\d+\))/$3$1$2/s' '`s` is used after its destroy'
+  tvmutant hook 's/\(call =destroy\S* b\.(\d+)\)/(call =destroy.2.sysvq0asl b.$1)/' 'its type.s hook is'
+  tvmutant erasure 's/"abc"/"abd"/' 'differs from the input'
+else
+  fail "examples/tv/owners.nim does not compile"
+fi
+
 if [ $fails -ne 0 ]; then
   echo "$fails test(s) failed"
   exit 1

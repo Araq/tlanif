@@ -103,12 +103,15 @@ proc isRoutineTag*(t: string): bool =
   t in ["proc", "func", "converter", "method", "iterator", "macro", "template"]
 
 proc indexModule(p: var Program; root: Cursor) =
+  ## Top-level declarations; an `include` leaves them in nested `(stmts …)`.
   for d in kids(root):
     let t = tag(d)
     if isRoutineTag(t) or t == "type" or t in ["const", "gvar", "glet", "tvar", "tlet"]:
       let first = sub(d)
       if first.kind == SymbolDef:
         p.decls[first.symId] = d
+    elif t == "stmts":
+      p.indexModule(d)
 
 proc findModuleFile(p: Program; suffix: string): string =
   result = ""
@@ -116,7 +119,8 @@ proc findModuleFile(p: Program; suffix: string): string =
     let f = d / (suffix & ".s.nif")
     if fileExists(f): return f
 
-proc loadFile(p: var Program; file: string): Cursor =
+proc loadFile*(p: var Program; file: string): Cursor =
+  ## Parses `file` and indexes its top-level declarations.
   var buf = parseFromFile(file, 1000, p.pool, p.tags)
   p.bufs.add ensureMove(buf)
   result = beginRead(p.bufs[^1])
