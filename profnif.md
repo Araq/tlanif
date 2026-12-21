@@ -249,6 +249,11 @@ bodies.
 
 ### Hints (`.hint.nif`, written by hexer passes)
 
+Status: the destroyer and the duplifier turned out not to need hints (see
+"Translation validation without hints" below). The format stays as the
+fallback for passes where the NIF alone doesn't determine the correspondence.
+cps is the first candidate, through `staterec` and `stateproc`.
+
 ```
 (hints (pass "destroyer")
   (input  "m.duplifier.nif" "<hash>")
@@ -423,6 +428,41 @@ Each pass gets a property suited to it:
 | lengcgen | refinement from value semantics to byte semantics, via the `abs` functions |
 | arkham / nifasm | Leng to machine code. Needs ISA semantics (Sail models for Arm/RISC-V; x86 later or never) |
 
+### Translation validation without hints
+
+The destroyer and the duplifier are validated from the NIF alone, with no
+hint files, so the compiler stays unchanged apart from writing each pass's
+output (`NIMONY_PASS_DUMP`). The correspondence that hints would have
+supplied can be read off the IR:
+
+- **Temporaries** are the output's declarations whose symbol the input
+  doesn't define. Their initializers say which input expression they hold.
+- **Hook calls** are identified by the basename of the callee: `=dup`,
+  `=copy`, `=sink`, `=wasMoved`, `=destroy`. A wrong name doesn't help an
+  attacker: a routine named like a hook is checked as that hook.
+- **Cut points** are unnecessary while a pass only inserts code: the check
+  is *erasure*. Removing the inserted temps, hook calls and the lowered
+  forms (`newobj`, `ret` via `result`, the OOM check) must give back the
+  input, up to a list of rewrites that are equivalences by the typing rules
+  (a magic replaced by its hook, a plain assignment for a type with trivial
+  hooks).
+- **Ownership** is checked on top of erasure. The destroyer: every owned
+  local is destroyed exactly once on every path, joins included. The
+  duplifier: every value stored into an owning position is fresh, a `=dup`,
+  or emptied by a later `=wasMoved` of its location, and a location isn't
+  read after an inserted `=wasMoved` until it is assigned again.
+- **Types** come from a small expression typer over the same NIF. It answers
+  only "does this type own, copy, destroy", and treats an unknown type as
+  owning, so gaps in it cause false alarms, not missed bugs.
+
+On nimony's test suite (1213 programs) this validates 1212. The remaining
+one is a real leak: an explicit `=copy` of `seq[T]` where `T` has a
+`=destroy` but no copy hooks (nimony#3581).
+
+Erasure stops working once a pass restructures control flow. cps will need
+the simulation check with cut points. The eraiser probably doesn't: its
+error branches are inserted code whose shape is fixed.
+
 The prior attempt in this direction, the `-d:verifyArc` straight-line RC
 checker hooked into nimony's `src/hexer/pipeline.nim`, is a reminder of what goes wrong
 without joins: it reported false positives on every branch. profnif's
@@ -448,7 +488,8 @@ Only features that make custom annotations more capable:
    are published as open in the IR instead of rejected", with no reference to
    a particular tool.
 5. **New shoggoth outputs.** On request, shoggoth writes the IR after each pass
-   together with its hints. The `.build` stage selector gets the values it
+   together with its hints. The first half exists as `NIMONY_PASS_DUMP`
+   (nimony#3582); hints aren't needed yet. The `.build` stage selector gets the values it
    needs (for example `"hexed"` for post-`cps` IR).
 
 With those, `decreases`, ghost variables, trigger hints, lemmas
@@ -481,9 +522,12 @@ the same verdicts as `leanback`. `leanback` stays as an independent oracle
 linearity and lockstep simulation on the whole test suite. This is the first
 security-relevant result. Expected outcome: real bugs, or confidence where
 there was none.
+*Done, without hints: erasure plus linearity, the whole test suite passes.*
 
 **M3: duplifier, eraiser, cps.** Same machinery, pass-specific properties.
 Prerequisite 3 lands here, since the eraiser must rewrite contracts.
+*Duplifier done (erasure plus move and ownership checks, found nimony#3581).
+Eraiser next, then cps.*
 
 **M4: the heap island.** Leng byte semantics, the symbolic heap, the `seq`
 representation predicate. `seqimpl`'s hooks and primitives proven against
@@ -535,9 +579,12 @@ Only a sanity check, not a target.
 
 - **The semantics doesn't match the backends.** Differential testing is
   ongoing work, not a one-off step.
-- **Hint formats couple profnif to pass internals.** Every pass change may
-  need a hint change. Mitigation: hints are untrusted and validation failures
-  name the pass and the hint.
+- **Validation couples profnif to pass internals.** Without hints, the
+  coupling is to the shape of each pass's output: a new lowering in the
+  destroyer or duplifier shows up as a validation failure until profnif
+  learns to erase it. That fails safe, and the test suite catches it before
+  users do. Hints, where used, are untrusted, and validation failures name
+  the pass and the hint.
 - **Quantifier instantiation does not saturate.** Budgets and trigger hints as
   custom pragmas. Lemma calls as the escape hatch.
 - **Separation-logic automation is hard.** Keep the islands small, start
