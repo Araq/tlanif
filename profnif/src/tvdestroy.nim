@@ -24,7 +24,7 @@
 ## already put `=wasMoved` after them, so the destroy still runs.
 
 import std / [tables, sets, strutils, assertions]
-import ir
+import ir, typer
 
 const NoSym = SymId(0)
 
@@ -49,9 +49,7 @@ type
     errors*: seq[string]
     routines*: int             ## routines whose linearity was checked
     destroys*: int             ## destroy calls checked
-    ownCache: Table[SymId, bool]
-    missing*: HashSet[SymId]   ## types whose declaration was not found
-    inProgress: HashSet[SymId]
+    ty*: Typer                 ## decides which types own something
     module: string
     # per routine
     routine: string
@@ -80,58 +78,7 @@ proc name(t: Tv; s: SymId): string = "`" & t.p.baseName(s) & "`"
 
 # ---------------------------------------------------------------- ownership
 
-proc ownedType(t: var Tv; n: Cursor): bool =
-  ## Does a value of type `n` own something its destructor releases?
-  result = false
-  case n.kind
-  of Symbol:
-    let s = n.symId
-    if t.ownCache.hasKey(s): return t.ownCache.getOrDefault(s)
-    if s in t.inProgress: return false
-    t.inProgress.incl s
-    let d = t.p.decl(s)
-    var r = false
-    if d.cursorIsNil:
-      t.missing.incl s
-    elif d.isTag("type"):
-      let k = kids(d)
-      if k.len >= 5:
-        # any lifecycle hook makes a type a resource: the lifter derives the
-        # missing ones, `=destroy` included
-        for h in ["destroy", "wasmoved", "dup", "copy", "sink", "trace"]:
-          if hasPragma(k[3], h): r = true
-        if not r: r = t.ownedType(k[4])
-    t.inProgress.excl s
-    t.ownCache[s] = r
-    result = r
-  of TagLit:
-    case tag(n)
-    of "ref":
-      result = true
-    of "object":
-      let k = kids(n)
-      for i in 0 ..< k.len:
-        if i == 0:
-          if not k[0].isDot and t.ownedType(k[0]): return true
-        elif k[i].isTag("fld"):
-          # a `{.cursor.}` field is a non-owning alias
-          if not hasPragma(kid(k[i], 2), "cursor") and t.ownedType(kid(k[i], 3)): return true
-    of "tuple", "closureTuple":
-      for x in kids(n):
-        if x.isTag("fld"):
-          if t.ownedType(kid(x, 3)): return true
-        elif x.isTag("kv"):
-          if t.ownedType(kid(x, 1)): return true     # a named field
-        elif t.ownedType(x): return true
-    of "array", "distinct", "sink", "owned":
-      result = t.ownedType(kid(n, 0))
-    of "proctype":
-      for x in kids(n):
-        if x.isTag("pragmas") and hasPragma(x, "closure"): return true
-    else:
-      result = false
-  else:
-    result = false
+proc ownedType(t: var Tv; n: Cursor): bool = t.ty.ownedType(t.p, n)
 
 proc typeHook(t: var Tv; n: Cursor): SymId =
   ## The destroy hook a nominal type declares, or `NoSym`.

@@ -25,9 +25,15 @@
 ## destroyed.
 
 import std / [tables, sets, strutils, assertions]
-import ir
+import ir, typer
 
 const NoSym = SymId(0)
+
+type
+  Moves = object
+    xs: seq[Cursor]            ## the statement list being checked
+    slots: seq[seq[Cursor]]    ## per statement: what its `=wasMoved` calls empty
+    used: seq[seq[bool]]       ## … and whether that is credited to a move yet
 
 type
   TvDup* = object
@@ -43,12 +49,20 @@ type
     lastTemp: SymId               ## the temp `peel` last put back
     uses: Table[SymId, int]       ## temp -> times it was put back
     fail: (Cursor, Cursor)        ## the mismatch that made the check fail
-    dropped*: int                 ## input hook magics on trivial types dropped
+    routine: string               ## the routine being checked
+    failWhy: string               ## why, when it is not just different trees
+    ty*: Typer
+    tempInit: Table[SymId, Cursor] ## the output's temps -> their initializers
+    outVals: Table[SymId, Cursor]  ## the output's locals -> their initializers
+    moves*: int                   ## moves into owning positions checked
+    stack: seq[Moves]             ## the statement lists being checked
+    dropped*: int                 ## input `destroy`/`wasmoved` on trivial types dropped
+    tracesDropped*: int           ## input `trace` calls dropped (the lifter's call)
 
 proc err(t: var TvDup; n: Cursor; msg: string) =
   var w = infoStr(n)
   if w.len == 0: w = t.module
-  t.errors.add w & " Error: duplifier: " & msg
+  t.errors.add w & " Error: duplifier: " & (if t.routine.len > 0: t.routine & ": " else: "") & msg
 
 proc hookName(t: TvDup; n: Cursor; prefixes: openArray[string]): bool =
   ## Is `n` a call of a hook whose name starts with one of `prefixes`?
@@ -269,12 +283,101 @@ proc watch(t: var TvDup; ys: seq[Cursor]; k: int; s: SymId): bool =
         result = false
     inc k
 
+type
+  Triviality = enum
+    PlainCopy    ## `=dup` copies the bits
+    PlainAssign  ## `=copy`, `=sink` copy the bits and destroy nothing
+    NoDestructor ## `=destroy`, `=wasMoved` do nothing
+
+proc trivial(t: var TvDup; x: Cursor; what: string; how: Triviality): bool =
+  ## Is `what` on the location or value `x` a no-op or a plain copy, as `how`
+  ## says? An expression whose type cannot be told is not trivial.
+  var x = x
+  if x.isTag("haddr") or x.isTag("addr"): x = kid(x, 0)
+  let ty = t.ty.typeOf(t.p, x)
+  let known = not ty.cursorIsNil
+  var why = ""
+  if not known:
+    result = x.kind in {IntLit, UIntLit, FloatLit, CharLit}
+  else:
+    result = true
+    if how in {PlainCopy, PlainAssign} and t.ty.copiesType(t.p, ty):
+      result = false
+      why = "` copies more than its bits"
+    if how in {PlainAssign, NoDestructor} and t.ty.destroysType(t.p, ty):
+      result = false
+      why = "` has a destructor"
+  if not result and t.failWhy.len == 0:
+    t.failWhy = (if known: what & " of `" & show(x) & "` is gone, but its type `" & show(ty) & why
+                 else: what & " of `" & show(x) & "` is gone, and its type cannot be told")
+
+proc isDefault(n: Cursor): bool =
+  ## A default value: zero, nil, false, or a constructor of defaults.
+  case n.kind
+  of IntLit: result = n.intVal == 0
+  of UIntLit: result = n.uintVal == 0'u64
+  of FloatLit: result = n.floatVal == 0.0
+  of CharLit: result = n.charLit == '\0'
+  of TagLit:
+    if n.isTag("nil") or n.isTag("false"):
+      result = true
+    elif n.isTag("suf"):
+      result = isDefault(kid(n, 0))
+    elif n.isTag("conv") or n.isTag("hconv"):
+      result = isDefault(kid(n, 1))
+    elif n.isTag("oconstr"):
+      result = true
+      for x in kids(n):
+        if x.isTag("kv") and not isDefault(kid(x, 1)): return false
+    elif n.isTag("tupconstr") or n.isTag("aconstr"):
+      result = true
+      let k = kids(n)
+      for i in 1 ..< k.len:
+        if not isDefault(k[i]): return false
+    else:
+      result = false
+  else: result = false
+
+proc cellInit(t: TvDup; x: Cursor): Cursor =
+  ## The `(oconstr T …)` the output initialized the new cell `x` holds with,
+  ## when `x` was bound to a lowered `newobj`.
+  result = default(Cursor)
+  if x.kind == Symbol:
+    var v = t.outVals.getOrDefault(x.symId, default(Cursor))
+    if not v.cursorIsNil and v.kind == Symbol:
+      result = t.newInit.getOrDefault(v.symId, default(Cursor))
+
+proc foldedWasMoved(t: TvDup; a: Cursor): bool =
+  ## `(wasmoved (haddr (dot (deref X) F)))` right after `X = newobj(…)`: the
+  ## duplifier gives the field its default value in the cell's constructor.
+  result = false
+  var x = kid(a, 0)
+  if x.isTag("haddr") or x.isTag("addr"): x = kid(x, 0)
+  if x.isTag("dot") and kid(x, 0).isTag("deref") and kid(x, 1).isSym:
+    let init = t.cellInit(kid(kid(x, 0), 0))
+    if not init.cursorIsNil:
+      for kv in kids(init):
+        if kv.isTag("kv") and kid(kv, 0).isSym and kid(kv, 0).symId == kid(x, 1).symId:
+          return isDefault(kid(kv, 1))
+
+proc droppable(a: Cursor): bool =
+  a.isTag("destroy") or a.isTag("wasmoved") or a.isTag("trace")
+
 proc trivialMagic(t: var TvDup; a: Cursor): bool =
-  ## An input hook magic the duplifier may drop: on a type with nothing to
-  ## destroy or trace it is a no-op. (Not checked yet: that the type is
-  ## trivial.)
-  result = a.isTag("destroy") or a.isTag("trace") or a.isTag("wasmoved")
-  if result: inc t.dropped
+  ## An input hook magic the duplifier may drop: on a type that owns nothing
+  ## it is a no-op.
+  result = false
+  if a.isTag("wasmoved") and t.foldedWasMoved(a):
+    result = true
+  elif a.isTag("destroy") or a.isTag("wasmoved"):
+    result = t.trivial(kid(a, 0), "the `" & tag(a) & "`", NoDestructor)
+    if result: inc t.dropped
+  elif a.isTag("trace"):
+    # the lifter decides which types the cycle collector traces; the
+    # duplifier drops the call when it offers no `=trace`. Checking that
+    # decision is checking the lifter.
+    result = true
+    inc t.tracesDropped
 
 proc retViaResult(t: var TvDup; a: Cursor; ys: seq[Cursor]; j: var int; where: var Cursor): bool =
   ## `ret x` became `result = x; …; ret result`, with only injected
@@ -300,14 +403,24 @@ proc sameList(t: var TvDup; xs, ys: seq[Cursor]; parent: Cursor; where: var Curs
       inc j
     elif i < xs.len and t.retViaResult(xs[i], ys, j, w):
       inc i
+    elif i + 1 < xs.len and droppable(xs[i]) and t.same(xs[i+1], ys[j], w) and
+        t.trivialMagic(xs[i]):
+      # the input magic is gone and the next statement is here: try this
+      # before taking the output statement for an inserted one
+      t.fail = (default(Cursor), default(Cursor))
+      t.failWhy = ""
+      i += 2
+      inc j
     elif t.injected(ys[j]):
       t.fail = (default(Cursor), default(Cursor))
+      t.failWhy = ""
       let m = t.movedArg(ys[j])
       if m != NoSym and not initializes(ys, j, m):
         discard t.watch(ys, j + 1, m)
       inc j
     elif i < xs.len and t.trivialMagic(xs[i]):
       t.fail = (default(Cursor), default(Cursor))
+      t.failWhy = ""
       inc i
       if ys[j].kind == DotToken: inc j   # it left an empty statement
     else:
@@ -344,6 +457,11 @@ proc magicHook(t: TvDup; a, b: Cursor): bool =
 proc rawSame(t: var TvDup; a, b: Cursor; where: var Cursor): bool
 
 proc sameImpl(t: var TvDup; a, b: Cursor; where: var Cursor): bool =
+  if isRoutineDecl(a) and isRoutineDecl(b):
+    # locals are unique only within their routine
+    t.ty.register(a)
+    t.ty.register(b)
+    if kid(a, 0).isSym: t.routine = t.p.baseName(kid(a, 0).symId)
   # what the input already has, the output keeps unchanged
   let mark = t.uses
   if a.kind == TagLit and b.kind == TagLit and a.cursorTagId == b.cursorTagId:
@@ -362,11 +480,15 @@ proc sameImpl(t: var TvDup; a, b: Cursor; where: var Cursor): bool =
       if not t.same(ka[i], x, where): return false
     inc t.hooks
     return true
-  if a.isTag("emove") or a.isTag("dup"):
-    # a move is a plain read; `=dup` of a trivial type is the value itself
+  if a.isTag("emove"):
+    # a move is a read; the `=wasMoved` that makes it one is checked apart
     return t.same(kid(a, 0), b, where)
-  if (a.isTag("copy") or a.isTag("sinkh")) and b.isTag("asgn"):
-    # `=copy` and `=sink` of a trivial type are an assignment
+  if a.isTag("dup"):
+    # `=dup` of a type that owns nothing is the value itself
+    return t.same(kid(a, 0), b, where) and t.trivial(kid(a, 0), "the `=dup`", PlainCopy)
+  if (a.isTag("copy") or a.isTag("sinkh")) and b.isTag("asgn") and
+      t.trivial(kid(a, 0), "the `=" & (if a.isTag("copy"): "copy" else: "sink") & "`", PlainAssign):
+    # `=copy` and `=sink` of a type that owns nothing are an assignment
     var d = kid(b, 0)
     if d.isTag("hderef") or d.isTag("deref"): d = kid(d, 0)
     var s = kid(a, 0)
@@ -407,10 +529,24 @@ proc sameImpl(t: var TvDup; a, b: Cursor; where: var Cursor): bool =
       var fields = initTable[SymId, Cursor]()
       for kv in kids(init):
         if kv.isTag("kv") and kid(kv, 0).kind == Symbol: fields[kid(kv, 0).symId] = kid(kv, 1)
+      var given = initHashSet[SymId]()
       for i in 1 ..< ka.len:
         if not ka[i].isTag("kv") or kid(ka[i], 0).kind != Symbol: return false
         let f = kid(ka[i], 0).symId
+        given.incl f
         if not fields.hasKey(f) or not t.same(kid(ka[i], 1), fields.getOrDefault(f), where):
+          return false
+      # the fields `newobj` leaves out get their default values
+      for f, v in fields:
+        if f notin given and not isDefault(v):
+          if t.failWhy.len == 0:
+            t.failWhy = "the new cell's field `" & t.p.baseName(f) & "` is not given a default value"
+          return false
+    elif not init.cursorIsNil:
+      for kv in kids(init):
+        if kv.isTag("kv") and not isDefault(kid(kv, 1)):
+          if t.failWhy.len == 0:
+            t.failWhy = "the new cell's field `" & show(kid(kv, 0)) & "` is not given a default value"
           return false
     return true
   if a.isTag("hderef") and b.isTag("deref"):
@@ -440,6 +576,246 @@ proc rawSame(t: var TvDup; a, b: Cursor; where: var Cursor): bool =
   else: result = false
   if not result and where.cursorIsNil: where = b
 
+# ---------------------------------------------------------------- ownership
+
+proc eqTree(a, b: Cursor): bool =
+  ## Structural equality, line information ignored.
+  if a.kind != b.kind: return false
+  case a.kind
+  of TagLit:
+    if a.cursorTagId != b.cursorTagId: return false
+    let ka = kids(a)
+    let kb = kids(b)
+    if ka.len != kb.len: return false
+    for i in 0 ..< ka.len:
+      if not eqTree(ka[i], kb[i]): return false
+    result = true
+  of Symbol, SymbolDef: result = a.symId == b.symId
+  of IntLit: result = a.intVal == b.intVal
+  of UIntLit: result = a.uintVal == b.uintVal
+  of StrLit, Ident: result = a.strVal == b.strVal
+  of CharLit: result = a.charLit == b.charLit
+  of FloatLit: result = a.floatVal == b.floatVal
+  of DotToken: result = true
+  else: result = false
+
+proc stripValue(n: Cursor): Cursor =
+  ## Looks through conversions and statement-list expressions at the value.
+  result = n
+  while true:
+    if result.isTag("conv") or result.isTag("hconv") or result.isTag("dconv") or
+        result.isTag("cast"):
+      result = kid(result, 1)
+    elif result.isTag("baseobj"):
+      result = kids(result)[^1]
+    elif result.isTag("expr"):
+      result = kids(result)[^1]
+    else:
+      return
+
+proc isLocation(t: var TvDup; n: Cursor): bool =
+  if n.kind == Symbol:
+    result = t.ty.isVariable(t.p, n.symId)
+  else:
+    result = n.isTag("dot") or n.isTag("tupat") or n.isTag("pat") or n.isTag("at") or
+             n.isTag("arrat") or n.isTag("deref") or n.isTag("hderef")
+
+proc movedTarget(t: TvDup; n: Cursor): Cursor =
+  ## `=wasMoved(haddr L)` -> L
+  result = default(Cursor)
+  if t.hookName(n, ["=wasMoved", "=wasmoved"]) and kids(n).len == 2:
+    result = kid(n, 1)
+    if result.isTag("haddr") or result.isTag("addr"): result = kid(result, 0)
+
+proc collectSlots(t: TvDup; n: Cursor; acc: var seq[Cursor]) =
+  ## The locations the `=wasMoved` calls in `n` empty, in order; control
+  ## flow and nested routines are not looked into.
+  let tg = t.movedTarget(n)
+  if not tg.cursorIsNil:
+    acc.add tg
+  elif n.kind == TagLit and not isControl(n) and not isRoutineDecl(n):
+    for x in kids(n): t.collectSlots(x, acc)
+
+proc credit(t: var TvDup; level, start: int; loc: Cursor): bool =
+  ## Finds the `=wasMoved(loc)` that empties `loc` after a move out of it:
+  ## in the statement list `level`, the first not yet credited one from
+  ## statement `start` on, before control flow. It may sit inside a
+  ## statement: the duplifier defers it past the call that takes the value.
+  result = false
+  var i = max(start, 0)
+  while i < t.stack[level].xs.len:
+    for j in 0 ..< t.stack[level].slots[i].len:
+      if not t.stack[level].used[i][j] and eqTree(t.stack[level].slots[i][j], loc):
+        t.stack[level].used[i][j] = true
+        return true
+    let x = t.stack[level].xs[i]
+    if isControl(x) and not t.isOomCheck(x):
+      return false   # the out-of-memory check does not come back
+    inc i
+
+proc rootIsResult(t: TvDup; n: Cursor): bool =
+  var n = n
+  while n.kind == TagLit and (n.isTag("dot") or n.isTag("tupat") or n.isTag("at") or
+      n.isTag("arrat")):
+    n = kid(n, 0)
+  result = n.kind == Symbol and t.ty.isResult(n.symId)
+
+proc refPointee(t: var TvDup; refType: Cursor): Cursor =
+  ## `T` of `ref T`, through aliases.
+  result = refType
+  let b = body(t.p, refType)
+  if not b.cursorIsNil and b.isTag("ref"): result = kid(b, 0)
+
+proc isConstr(n: Cursor): bool =
+  n.isTag("oconstr") or n.isTag("tupconstr") or n.isTag("aconstr") or
+    n.isTag("newobj") or n.isTag("newref")
+
+proc consume(t: var TvDup; k: int; v: Cursor; what: string)
+
+proc owningParts(t: var TvDup; k: int; n: Cursor) =
+  ## The parts of a constructor whose value is owned are owning positions.
+  let kn = kids(n)
+  case tag(n)
+  of "oconstr", "newobj":
+    var objType = kn[0]
+    if n.isTag("newobj"): objType = t.refPointee(objType)
+    for i in 1 ..< kn.len:
+      if kn[i].isTag("kv") and kid(kn[i], 0).isSym:
+        let f = fieldType(t.p, objType, kid(kn[i], 0).symId)
+        if f.cursorIsNil or not hasPragma(kid(f, 2), "cursor"):
+          t.consume(k, kid(kn[i], 1), "a field of `" & show(kn[0]) & "`")
+  of "tupconstr", "aconstr":
+    for i in 1 ..< kn.len: t.consume(k, kn[i], "an element of `" & show(kn[0]) & "`")
+  of "newref":
+    if kn.len == 2: t.consume(k, kn[1], "a new `ref`")
+  else: discard
+
+proc consume(t: var TvDup; k: int; v: Cursor; what: string) =
+  ## `v` goes into an owning position in statement `k` of the innermost
+  ## statement list.
+  # a value that stays where it was is a copy: fine when copying the type
+  # is copying its bits. Otherwise it is a move, and the source must not be
+  # destroyed again: fine when it has no destructor.
+  let vt = t.ty.typeOf(t.p, v)
+  let known = not vt.cursorIsNil
+  if known and not (t.ty.copiesType(t.p, vt) and t.ty.destroysType(t.p, vt)): return
+  var src = stripValue(v)
+  if isConstr(src):
+    # a constructor in an owning position owns its parts
+    t.owningParts(k, src)
+    return
+  var level = t.stack.len - 1
+  let stmt = t.stack[level].xs[k]
+  var start = k   # the consuming statement itself may hold the `=wasMoved`
+  var steps = 0
+  while src.kind == Symbol and t.tempInit.hasKey(src.symId) and steps < 20:
+    # a temp: the move happened where it was bound, perhaps in an enclosing
+    # statement list
+    inc steps
+    let init = stripValue(t.tempInit.getOrDefault(src.symId))
+    var found = false
+    var l = t.stack.len - 1
+    while not found and l >= 0:
+      for i in 0 ..< t.stack[l].xs.len:
+        let d = t.stack[l].xs[i]
+        if (d.isTag("cursor") or d.isTag("var") or d.isTag("let")) and
+            kid(d, 0).kind == SymbolDef and kid(d, 0).symId == src.symId:
+          start = i + 1
+          level = l
+          found = true
+      dec l
+    if not found:
+      level = t.stack.len - 1
+      start = 0
+    src = init
+  if isConstr(src) or not t.isLocation(src): return   # a fresh value
+  if (stmt.isTag("ret") or stmt.isTag("raise")) and t.rootIsResult(src):
+    return   # `result` is handed over, not destroyed
+  inc t.moves
+  if not t.credit(level, start, src):
+    t.err src, (if known: "" else: "(type unknown) ") & "`" & show(src) & "` is moved into " &
+      what & " but not emptied with `=wasMoved`, in: " & show(stmt)
+
+proc sinkParams(t: var TvDup; callee: Cursor): seq[bool] =
+  ## Which parameters of `callee` are `sink`?
+  result = @[]
+  if callee.kind == Symbol:
+    let d = t.p.decl(callee.symId)
+    if not d.cursorIsNil and isRoutineTag(tag(d)):
+      for x in kids(asRoutine(d).params):
+        if x.isTag("param"): result.add kid(x, 3).isTag("sink")
+      return
+    let pt = t.ty.typeOf(t.p, callee)
+    var b = body(t.p, pt)
+    if not b.cursorIsNil and b.isTag("closureTuple"): b = kid(b, 0)
+    if not b.cursorIsNil and b.isTag("proctype"):
+      for x in kids(kid(b, 1)):
+        if x.isTag("param"): result.add kid(x, 3).isTag("sink")
+
+proc ownList(t: var TvDup; n: Cursor)
+
+proc ownExpr(t: var TvDup; k: int; n: Cursor) =
+  ## The owning positions in `n`, part of statement `k`.
+  if n.kind != TagLit: return
+  if n.isTag("stmts") or n.isTag("scope"):
+    t.ownList(n)
+    return
+  if isRoutineDecl(n):
+    let r = asRoutine(n)
+    if kid(n, 0).isSym: t.routine = t.p.baseName(kid(n, 0).symId)
+    if not hasPragma(r.pragmas, "nodestroy") and r.typevars.isDot and
+        not n.isTag("template") and not n.isTag("macro"):
+      # the duplifier leaves `.nodestroy` routines (hooks among them),
+      # generic ones and templates alone
+      t.ty.register(n)
+      t.ownList(r.body)
+    return
+  if n.isTag("type") or n.isTag("cursor"):
+    return
+  let kn = kids(n)
+  case tag(n)
+  of "var", "let", "gvar", "glet", "tvar", "tlet", "result":
+    if kn.len >= 5 and not kn[4].isDot and t.ty.ownedType(t.p, kn[3]):
+      t.consume(k, kn[4], "`" & t.p.baseName(kn[0].symId) & "`")
+    if kn.len >= 5: t.ownExpr(k, kn[4])
+    return
+  of "asgn":
+    var known = false
+    if not t.ty.borrows(t.p, kn[0]) and t.ty.ownedExpr(t.p, kn[0], known):
+      t.consume(k, kn[1], "`" & show(kn[0]) & "`")
+  of "call", "cmd", "proccall":
+    # the duplifier calls `=sink` only where the program does
+    if not t.hookName(n, ["="]):
+      let sinks = t.sinkParams(kn[0])
+      for i in 1 ..< kn.len:
+        if i - 1 < sinks.len and sinks[i-1]:
+          t.consume(k, kn[i], "a sink parameter of `" & show(kn[0]) & "`")
+  of "newobj", "newref":
+    t.owningParts(k, n)   # the new cell owns its parts
+  else: discard
+  for x in kn: t.ownExpr(k, x)
+
+proc ownList(t: var TvDup; n: Cursor) =
+  var m = Moves(xs: flatKids(n))
+  for x in m.xs:
+    var acc: seq[Cursor] = @[]
+    t.collectSlots(x, acc)
+    m.used.add newSeq[bool](acc.len)
+    m.slots.add acc
+  t.stack.add m
+  let level = t.stack.len - 1
+  for k in 0 ..< t.stack[level].xs.len:
+    let x = t.stack[level].xs[k]
+    t.ownExpr(k, x)
+  t.stack.setLen level
+
+proc collectVals(t: var TvDup; n: Cursor) =
+  if n.kind != TagLit: return
+  if n.isTag("var") or n.isTag("let") or n.isTag("cursor"):
+    let k = kids(n)
+    if k.len >= 5 and k[0].kind == SymbolDef: t.outVals[k[0].symId] = k[4]
+  for x in kids(n): t.collectVals(x)
+
 proc checkModule*(t: var TvDup; inputFile, outputFile: string) =
   t.module = outputFile
   let a = t.p.loadFile(inputFile)
@@ -452,6 +828,18 @@ proc checkModule*(t: var TvDup; inputFile, outputFile: string) =
   t.uses = initTable[SymId, int]()
   var where = default(Cursor)
   t.fail = (default(Cursor), default(Cursor))
+  t.failWhy = ""
+  t.ty.register(a)
+  t.ty.register(b)
+  t.outVals = initTable[SymId, Cursor]()
+  t.collectVals(b)
   if not t.sameList(flatKids(a), flatKids(b), b, where):
-    t.err where, "the output is not the input with hook calls and temps added\n  input:  " &
+    t.err where, "the output is not the input with hook calls and temps added" &
+      (if t.failWhy.len > 0: ": " & t.failWhy else: "") & "\n  input:  " &
       show(t.fail[0]) & "\n  output: " & show(t.fail[1])
+  # temps from the output's declarations, not from the alignment: it may
+  # have stopped early
+  t.tempInit = initTable[SymId, Cursor]()
+  for sym, v in t.outVals:
+    if sym notin t.inputDefs: t.tempInit[sym] = v
+  t.ownList(b)

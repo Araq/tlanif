@@ -33,7 +33,7 @@ proc validate(paths, files: seq[string]) =
     mods.add t.loadPair(inFile, outFile)
   for i in 0 ..< mods.len:
     t.checkModule(mods[i], files[i+1])
-  for s in t.missing:
+  for s in t.ty.missing:
     t.errors.add "Error: destroyer: cannot find the declaration of type `" &
                  t.p.symName(s) & "`; pass the directory of its module with --path"
   var d = TvDup(p: openProgram(files[0], paths))
@@ -48,7 +48,7 @@ proc validate(paths, files: seq[string]) =
   echo "profcheck: destroyer: ", files.len - 1, " modules, ", t.routines, " routines, ",
        t.destroys, " destroys checked, ", t.errors.len, " errors"
   echo "profcheck: duplifier: ", dupModules, " modules, ", d.temps, " temps and ",
-       d.hooks, " hook calls undone, ", d.errors.len, " errors"
+       d.hooks, " hook calls undone, ", d.moves, " moves checked, ", d.errors.len, " errors"
   if t.errors.len + d.errors.len > 0: quit 1
 
 proc main() =

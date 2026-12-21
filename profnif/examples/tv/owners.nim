@@ -28,6 +28,11 @@ proc g(a: sink seq[int]): int =
   var b = a
   result = b.len
 
+proc h(a: seq[int]): int =
+  var b = a       # `a` is borrowed: this needs a `=dup`
+  b.add 1
+  result = b.len + a.len
+
 proc loops(n: int): int =
   result = 0
   var i = 0
@@ -81,4 +86,4 @@ proc tree(): int =
   visit(root)
   result = counter + root.kids.len
 
-echo f(5), g(@[1, 2]), loops(10), shapes(Line), catcher(3), catcher(-1), tree()
+echo f(5), g(@[1, 2]), h(@[3]), loops(10), shapes(Line), catcher(3), catcher(-1), tree()

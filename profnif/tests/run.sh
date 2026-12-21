@@ -142,7 +142,9 @@ if NIMONY_PASS_DUMP="$tvdump" "$NIMONY" c --nimcache:"$WORK/nc-owners" examples/
     fi
   }
   dupmutant erasure 's/"abc"/"abd"/' 'not the input with hook calls'
-  dupmutant early 's/(\(cursor\S* :`tmp\.0 [^\n]*\n)(\s*\(call\S* =wasMoved\S*\s*\(haddr\S* `x\.2\S*\)\))/$2\n$1/' 'is read after its `=wasMoved`'
+  dupmutant early 's/(\(cursor\S* :`tmp\.0 [^\n]*(`x\.\d+)\)\n)(\s*\(call\S* =wasMoved\S*\s*\(haddr\S* \2\S*\)\))/$3\n$1/' 'is read after its `=wasMoved`'
+  dupmutant nodup 's/\(call\S* =dup\S* (a\.1)\)/$1/' '`a.1` is moved into `b` but not emptied'
+  dupmutant nowasmoved 's/\(call\S* =wasMoved\S*\s*\(haddr a\.0\)\)//' '`a.0` is moved into `b` but not emptied'
   dupmutant swapped 's/(a\.0\S* )`tmp\.0/$1`tmp.X/; s/(b\.0\S* )`tmp\.1/$1`tmp.0/; s/`tmp\.X/`tmp.1/' 'not the input with hook calls'
 else
   fail "examples/tv/owners.nim does not compile"

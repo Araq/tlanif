@@ -56,13 +56,28 @@ suite.
 When `<module>.eraiser.nif` is next to it, the run of the duplifier is checked
 too, without hints from the compiler: what it added is told by the hooks'
 names (`=dup…`, `=wasMoved…`, `=destroy…`, `=copy…`, `=sink…`) and by which
-locals the input does not declare (its temps). Putting every temp's value
-back at its use, turning hook calls back into the input's magics or plain
-assignments, and undoing the `newobj`/`newref` lowering must give the input.
-After a `=wasMoved` the duplifier inserted, the location is not read until it
-gets a new value. Not checked yet: that a dropped `=dup`/`=destroy` was on a
-type without hooks, and that every value put into an owning position is
-fresh, a `=dup`, or moved out of its location; both need expression types.
+locals the input does not declare (its temps).
+
+- **Erasure.** Putting every temp's value back at its use, turning hook
+  calls back into the input's magics, and undoing the `newobj`/`newref`
+  lowering must give the input. A magic may only disappear, or become a
+  plain assignment, when the type makes it a no-op: `src/typer.nim` types
+  the expression and decides whether copying the type is more than copying
+  its bits (a `ref`, a closure, a hand-written `=dup`/`=copy`/`=sink`) and
+  whether its destructor does anything (a `ref`, a closure, a hand-written
+  `=destroy`). Lifted hooks alone do not count. Which types the cycle
+  collector traces is the lifter's decision: a dropped `trace` is not
+  checked.
+- **Moves.** A location's value put into an owning position (a `var`/`let`
+  value, an assignment to an owning location, a `sink` parameter, a part of
+  a constructor that is itself owned) must be fresh, a `=dup`, or emptied by
+  a `=wasMoved` of that location afterwards, one per move, before control
+  flow. A type whose copy is its bits, or that has no destructor, needs
+  none. After an inserted `=wasMoved`, the location is not read until it
+  gets a new value.
+
+`.nodestroy` routines (hooks among them), generic routines and templates
+are left alone by the duplifier and by the move check.
 
 ## Specifications
 
