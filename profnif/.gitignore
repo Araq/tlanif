@@ -1,0 +1,5 @@
+nimcache/
+bin/
+*.vc.nif
+*.cert.nif
+*.verdict.nif

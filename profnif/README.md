@@ -1,0 +1,56 @@
+# profnif
+
+A proof engine for Nimony that reads and writes NIF. The plan is in
+[`../profnif.md`](../profnif.md); this is milestones M0 and M1: obligations
+from `requires`/`ensures`/`.invariant`, overflow and index checks, proved by
+congruence closure, linear integer arithmetic and quantifier instantiation.
+
+Two programs, so the search never has to be trusted:
+
+- `profnif` computes the obligations of a module (`.vc.nif`), searches a
+  proof of each one and writes the proofs (`.cert.nif`) and verdicts
+  (`.verdict.nif`).
+- `profcheck` computes the obligations again and checks every proof of the
+  certificate step by step. It trusts `kernel`, `terms`, `logicio`, `cc`, `ir`
+  and `vcgen` (about 2100 lines), not `engine` or `lia`.
+
+## Building and testing
+
+Needs a nimony checkout next to tlanif (`../../nimony`, or set `$NIMONY`
+to its `bin/nimony`) with `std/leanspec`, which nimony PR #3574 adds:
+
+```
+./build.sh        # bin/profnif, bin/profcheck
+tests/run.sh      # the examples, mutants and tampered certificates
+```
+
+## Using it
+
+```
+nimony c --nimcache:nc examples/isort.nim
+bin/profnif nc/<module>.s.nif       # writes nc/<module>.{vc,cert,verdict}.nif
+bin/profcheck nc/<module>.s.nif     # checks nc/<module>.cert.nif
+```
+
+Both exit with 1 and report `file(line, col) Error: ...` for every
+obligation without an accepted proof. `profnif --trace:vc.N` prints the
+search for one obligation.
+
+## Specifications
+
+`std/leanspec` declares the specification functions (`sortedRange`,
+`leRanges`, `perm`, `swapped`); `src/prelude.nif` gives the lemmas the engine
+may use about them, as axioms with triggers. The lemmas are proved in
+nimony's `src/leanback/Nimony.lean`.
+
+## Limits of M1
+
+- Integers are checked `int64` arithmetic in terms, so a 64-bit variable is
+  not assumed to be inside its type's range, and an overflow obligation
+  demands `|x| <= 2^62`. Both are sound; a program that needs values close to
+  `2^63` is left undecided.
+- No learning in the search, and a fixed budget of case splits, quantifier
+  instances and instantiation rounds: an obligation outside it is reported
+  as undecided, with the budget that ran out.
+- No heap, no calls with side effects beyond `var` parameters, no
+  termination.

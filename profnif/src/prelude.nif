@@ -1,0 +1,81 @@
+(.nif27)
+(prelude
+ (decl sortedRange.0 (params (seqof (zint)) (zint) (zint)) (bool))
+ (decl leRanges.0 (params (seqof (zint)) (zint) (zint) (zint) (zint)) (bool))
+ (decl swapped.0 (params (seqof (zint)) (zint) (zint)) (seqof (zint)))
+ (alias "Nimony.SortedRange" sortedRange.0)
+ (alias "Nimony.LeRanges" leRanges.0)
+ (alias "Nimony.Perm" perm)
+ (alias "Nimony.swapped" swapped.0)
+
+ (axiom :len_nonneg.0
+  (forall (binder :s.0 (seqof (zint))) (trigger (slen s.0))
+   (le (zint) 0 (slen s.0))))
+
+ (axiom :len_set.0
+  (forall (binder :s.0 (seqof (zint))) (binder :i.0 (zint)) (binder :v.0 (zint))
+   (trigger (supd s.0 i.0 v.0))
+   (eq (zint) (slen (supd s.0 i.0 v.0)) (slen s.0))))
+
+ (axiom :get_set.0
+  (forall (binder :s.0 (seqof (zint))) (binder :i.0 (zint)) (binder :v.0 (zint)) (binder :j.0 (zint))
+   (trigger (sat (supd s.0 i.0 v.0) j.0))
+   (and
+    (implies (and (eq (zint) i.0 j.0) (le (zint) 0 i.0) (lt (zint) i.0 (slen s.0)))
+     (eq (zint) (sat (supd s.0 i.0 v.0) j.0) v.0))
+    (implies (not (and (eq (zint) i.0 j.0) (le (zint) 0 i.0) (lt (zint) i.0 (slen s.0))))
+     (eq (zint) (sat (supd s.0 i.0 v.0) j.0) (sat s.0 j.0))))))
+
+ (axiom :sorted_elim.0
+  (forall (binder :s.0 (seqof (zint))) (binder :lo.0 (zint)) (binder :hi.0 (zint))
+          (binder :a.0 (zint)) (binder :b.0 (zint))
+   (trigger (app sortedRange.0 s.0 lo.0 hi.0) (sat s.0 a.0) (sat s.0 b.0))
+   (implies (and (app sortedRange.0 s.0 lo.0 hi.0) (le (zint) lo.0 a.0) (lt (zint) a.0 b.0)
+                 (lt (zint) b.0 hi.0))
+    (le (zint) (sat s.0 a.0) (sat s.0 b.0)))))
+
+ (axiom :sorted_intro.0
+  (forall (binder :s.0 (seqof (zint))) (binder :lo.0 (zint)) (binder :hi.0 (zint))
+   (trigger (not (app sortedRange.0 s.0 lo.0 hi.0)))
+   (implies (not (app sortedRange.0 s.0 lo.0 hi.0))
+    (exists (binder :a.0 (zint)) (binder :b.0 (zint))
+     (and (le (zint) lo.0 a.0) (lt (zint) a.0 b.0) (lt (zint) b.0 hi.0)
+          (lt (zint) (sat s.0 b.0) (sat s.0 a.0)))))))
+
+ (axiom :leranges_elim.0
+  (forall (binder :s.0 (seqof (zint))) (binder :lo1.0 (zint)) (binder :hi1.0 (zint))
+          (binder :lo2.0 (zint)) (binder :hi2.0 (zint)) (binder :a.0 (zint)) (binder :b.0 (zint))
+   (trigger (app leRanges.0 s.0 lo1.0 hi1.0 lo2.0 hi2.0) (sat s.0 a.0) (sat s.0 b.0))
+   (implies (and (app leRanges.0 s.0 lo1.0 hi1.0 lo2.0 hi2.0)
+                 (le (zint) lo1.0 a.0) (lt (zint) a.0 hi1.0)
+                 (le (zint) lo2.0 b.0) (lt (zint) b.0 hi2.0))
+    (le (zint) (sat s.0 a.0) (sat s.0 b.0)))))
+
+ (axiom :leranges_intro.0
+  (forall (binder :s.0 (seqof (zint))) (binder :lo1.0 (zint)) (binder :hi1.0 (zint))
+          (binder :lo2.0 (zint)) (binder :hi2.0 (zint))
+   (trigger (not (app leRanges.0 s.0 lo1.0 hi1.0 lo2.0 hi2.0)))
+   (implies (not (app leRanges.0 s.0 lo1.0 hi1.0 lo2.0 hi2.0))
+    (exists (binder :a.0 (zint)) (binder :b.0 (zint))
+     (and (le (zint) lo1.0 a.0) (lt (zint) a.0 hi1.0)
+          (le (zint) lo2.0 b.0) (lt (zint) b.0 hi2.0)
+          (lt (zint) (sat s.0 b.0) (sat s.0 a.0)))))))
+
+ (axiom :perm_refl.0
+  (forall (binder :s.0 (seqof (zint))) (trigger (perm s.0 s.0))
+   (perm s.0 s.0)))
+
+ (axiom :perm_swap.0
+  (forall (binder :s.0 (seqof (zint))) (binder :t.0 (seqof (zint)))
+          (binder :i.0 (zint)) (binder :j.0 (zint))
+   (trigger (supd (supd s.0 i.0 (sat s.0 j.0)) j.0 (sat s.0 i.0)) (perm s.0 t.0))
+   (implies (and (perm s.0 t.0) (le (zint) 0 i.0) (lt (zint) i.0 (slen s.0))
+                 (le (zint) 0 j.0) (lt (zint) j.0 (slen s.0)))
+    (perm (supd (supd s.0 i.0 (sat s.0 j.0)) j.0 (sat s.0 i.0)) t.0))))
+
+ (axiom :swapped_def.0
+  (forall (binder :s.0 (seqof (zint))) (binder :i.0 (zint)) (binder :j.0 (zint))
+   (trigger (app swapped.0 s.0 i.0 j.0))
+   (eq (seqof (zint)) (app swapped.0 s.0 i.0 j.0)
+    (supd (supd s.0 i.0 (sat s.0 j.0)) j.0 (sat s.0 i.0)))))
+)
