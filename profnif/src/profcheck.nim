@@ -14,7 +14,7 @@
 
 import std / [syncio, cmdline, strutils, tables]
 import std / os
-import terms, ir, vcgen, vcfile, kernel, tvdestroy, tvdup, tveraiser, tvcps
+import terms, ir, vcgen, vcfile, kernel, tvdestroy, tvdup, tveraiser, tvcps, lengvc
 
 proc usage() {.noreturn.} =
   quit """usage: profcheck [--path:DIR]* [--srcdir:DIR]* module.s.nif [module.cert.nif]
@@ -100,10 +100,17 @@ proc main() =
   if files.len == 0 or files.len > 2: usage()
   if srcDirs.len == 0: srcDirs.add ""
   let input = files[0]
-  let base = if input.endsWith(".s.nif"): input.substr(0, input.len - 7) else: input
+  let base = if input.endsWith(".s.nif"): input.substr(0, input.len - 7)
+             elif input.endsWith(".c.nif"): input.substr(0, input.len - 7)
+             else: input
   let certFile = if files.len == 2: files[1] else: base & ".cert.nif"
-  var g = initGen(input, paths, srcDirs)
-  g.generate()
+  var g: Gen
+  if input.endsWith(".c.nif"):
+    var checked: seq[string] = @[]
+    g = generateLeng(input, checked)
+  else:
+    g = initGen(input, paths, srcDirs)
+    g.generate()
   var buf = parseFromFile(certFile, 1000, g.p.pool, g.p.tags)
   let root = beginRead(buf)
   if not root.isTag("cert"): quit "Error: profcheck: not a certificate: " & certFile

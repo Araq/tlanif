@@ -36,6 +36,23 @@ Both exit with 1 and report `file(line, col) Error: ...` for every
 obligation without an accepted proof. `profnif --trace:vc.N` prints the
 search for one obligation.
 
+## Leng: the heap (M4)
+
+`profnif` also accepts a Leng module, the `.c.nif` file lengcgen writes into
+`nc/c/<main>/`. It proves the instances of the primitives in
+`src/seqspec.nif` (so far `seq[int]`'s `len`, `[]` and `[]=`) against
+their abstract contracts. The proofs run over a byte-addressed symbolic heap.
+On entry a `seq` is unfolded into its representation: no buffer, or an
+allocation holding the initialized elements followed by the free capacity.
+On exit it is folded back. Reads of memory nothing wrote, accesses outside
+what the routine owns, and leaks are all obligations that fail.
+
+```
+nimony c --nimcache:nc examples/leng/seqs.nim
+bin/profnif nc/c/<m>/<m>.c.nif
+bin/profcheck nc/c/<m>/<m>.c.nif nc/c/<m>/<m>.cert.nif
+```
+
 ## Translation validation (M2, M3)
 
 `profcheck --tv` checks runs of hexer's destroyer. nimony writes the input

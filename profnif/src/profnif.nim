@@ -12,7 +12,7 @@
 ## left without a proof.
 
 import std / [syncio, cmdline, strutils]
-import terms, vcgen, vcfile, engine
+import terms, vcgen, vcfile, engine, lengvc
 
 proc usage() {.noreturn.} =
   quit """usage: profnif [--path:DIR]* [--srcdir:DIR]* [--out:BASE] module.s.nif
@@ -39,9 +39,17 @@ proc main() =
   if input.len == 0: usage()
   if srcDirs.len == 0: srcDirs.add ""
   if outBase.len == 0:
-    outBase = if input.endsWith(".s.nif"): input.substr(0, input.len - 7) else: input
-  var g = initGen(input, paths, srcDirs)
-  g.generate()
+    outBase = if input.endsWith(".s.nif") or input.endsWith(".c.nif"): input.substr(0, input.len - 7)
+              else: input
+  var g: Gen
+  if input.endsWith(".c.nif"):
+    # Leng: per instance, over the heap
+    var checked: seq[string] = @[]
+    g = generateLeng(input, checked)
+    echo "profnif: leng: ", checked.len, " routines with a contract: ", checked.join(", ")
+  else:
+    g = initGen(input, paths, srcDirs)
+    g.generate()
   g.writeVcFile(outBase & ".vc.nif", input)
   var e = initEngine(g.th)
   var cert = "(.nif27)\n(cert (about " & nifStr(input) & ")\n"

@@ -1,0 +1,12 @@
+(.nif27)
+(spec
+ (contract "len" (params seqval)
+  (ensures (and (eq (seqof (zint)) ys0.0 xs0.0)
+                (eq (zint) result.0 (slen xs0.0)))))
+ (contract "[]" (params seqref int)
+  (requires (and (le (zint) 0 p1.0) (lt (zint) p1.0 (slen xs0.0))))
+  (ensures (and (eq (seqof (zint)) ys0.0 xs0.0)
+                (eq (zint) result.0 (add (zint) data0.0 (mul (zint) 8 p1.0))))))
+ (contract "[]=" (params seqref int int)
+  (requires (and (le (zint) 0 p1.0) (lt (zint) p1.0 (slen xs0.0))))
+  (ensures (eq (seqof (zint)) ys0.0 (supd xs0.0 p1.0 p2.0)))))

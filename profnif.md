@@ -542,6 +542,55 @@ M3 is complete: 909 coroutines of nimony's test suite validate.*
 representation predicate. `seqimpl`'s hooks and primitives proven against
 `abs`. This turns the value semantics of M1 into a theorem.
 
+Decided: proofs are about Leng, **per instance** (`seq[int]`'s `add` as
+lengcgen emits it), with byte-addressed memory and the target's layout; and
+reading memory nothing wrote is an **obligation**, not an arbitrary value.
+A moved `seq` is `len = 0, data = nil`, so its abstract value is `@[]`: the
+language's move-resets-to-default rule answers the open question for `seq`.
+
+What Leng lost has to come back from elsewhere. Its `requires` are runtime
+checks calling `panic`, its contracts are gone. So the abstract contracts of
+the primitives live in a spec file (`spec/seq.nif`), one per hooked type,
+with the representation predicate:
+
+```
+seqrep(v, xs) :=  v.len = slen(xs) and 0 <= v.len and
+  ( v.data = nil and v.len = 0
+  | v.data != nil and alloc(v.data, c) * arr(v.data, T, v.len, xs)
+                  * uarr(v.data + v.len*sizeof(T), T, c div sizeof(T) - v.len)
+                  and allocatedSize(v.data) = c )
+abs(seq[T], v, heap) = xs
+```
+
+`arr` owns initialized elements, `uarr` owned but never written ones. The
+allocator (`alloc`, `realloc`, `dealloc`, `allocatedSize`, `oomHandler`) is
+outside the island: its contracts are trusted and listed in the spec file.
+A call to `panic` ends the path: the program stops and nothing after it can
+be observed.
+
+The heap is handled by the obligation generator itself, deterministically:
+chunks are matched by the normal form of their addresses (base plus linear
+offset), never by search, and every side condition (an index in range, a
+length that fits) is an ordinary obligation for the engine. Fold and unfold
+of `seqrep` happen at routine entry and exit and where the outline says.
+
+Slices:
+
+1. **Leng frontend and the symbolic heap.** Leng loader, layout of the
+   target, cells, `arr`/`uarr`/`alloc` chunks, `pat`, `deref`, `dot`,
+   `addr`; `len`, `[]` and `[]=` of `seq[int]` proven against `abs`.
+2. **Allocation.** The allocator's contracts, `keepovf`/`ovf`, `add`,
+   `newSeqUninit`, `=wasMoved`, `=destroy`.
+3. **Loops over the heap.** Invariants with heap assertions: `=dup`,
+   `=copy`, `setLen`, `shrink`, `@`.
+4. **The bridge.** M1's built-in sequence theory for `seq[int]` replaced by
+   the contracts proven here; then `string`, then other instances.
+
+Status: slice 1 is done (`src/lengvc.nim`, the contracts in
+`src/seqspec.nif`). Fold and unfold are fixed at entry and exit for now. The
+empty buffer's abstract value is a constant `snil`, because the engine has no
+extensionality.
+
 **M5: bits.** SAT + bit-blasting with DRAT certificates. `cast`, shifts,
 masks, fixed-width overflow behaviour.
 
