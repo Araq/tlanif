@@ -36,7 +36,7 @@ Both exit with 1 and report `file(line, col) Error: ...` for every
 obligation without an accepted proof. `profnif --trace:vc.N` prints the
 search for one obligation.
 
-## Translation validation (M2, M3 in progress)
+## Translation validation (M2, M3)
 
 `profcheck --tv` checks runs of hexer's destroyer. nimony writes the input
 and output of every hexer pass when `NIMONY_PASS_DUMP` names a directory:
@@ -100,6 +100,24 @@ does the check:
   `return` and `jmp` run the `finally` bodies of the `try` regions they
   leave. Each `finally` copy is checked against the input's `finally`, with
   its locals and labels renamed, under the frames outside its `try`.
+
+When `<module>.cps.nif` is next to it, the run of the cps pass is checked as
+well (`src/tvcps.nim`). cps turns a `.passive` routine into a frame type, an
+entry proc, one proc per state and an `init` wrapper, so erasure is out:
+the checker **simulates** the routine and its state machine in lockstep.
+Statements pair with statements, branches (`if`, `case`) with branches on
+the same condition, a passive call with a suspension that continues in the
+state where the input goes on, and the end of the routine with the hand-back
+to the caller. A transition to another state is a silent step. Locals live
+in frame fields (one local per field, of its type) or stay locals of a state
+proc, which is only right while control stays in that proc. The entry proc
+must copy every parameter into the frame and keep the result slot and the
+caller; the `init` wrapper must allocate the right frame. Outside of
+coroutines the output is the input with passive calls driven by `complete`,
+passive routines used as values replaced by their `init` wrappers, and
+passive and closure iterator types given the wrapper's signature. Routines
+using `delay`, `delay0` or `suspend`, and passive iterators, are counted as
+skipped.
 
 ## Specifications
 

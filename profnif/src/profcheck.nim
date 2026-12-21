@@ -14,7 +14,7 @@
 
 import std / [syncio, cmdline, strutils, tables]
 import std / os
-import terms, ir, vcgen, vcfile, kernel, tvdestroy, tvdup, tveraiser
+import terms, ir, vcgen, vcfile, kernel, tvdestroy, tvdup, tveraiser, tvcps
 
 proc usage() {.noreturn.} =
   quit """usage: profcheck [--path:DIR]* [--srcdir:DIR]* module.s.nif [module.cert.nif]
@@ -55,9 +55,20 @@ proc validate(paths, files: seq[string]) =
     if fileExists(base & ".lambdalift.nif") and fileExists(base & ".eraiser.nif"):
       r.checkModule(base & ".lambdalift.nif", base & ".eraiser.nif")
       inc raiseModules
+  var c = TvCps(p: openProgram(files[0], paths))
+  var cpsModules = 0
+  for i in 1 ..< files.len:
+    let base = files[i].substr(0, files[i].len - len(".destroyer.nif") - 1)
+    if fileExists(base & ".cps.nif"): c.preload(base & ".destroyer.nif")
+  for i in 1 ..< files.len:
+    let base = files[i].substr(0, files[i].len - len(".destroyer.nif") - 1)
+    if fileExists(base & ".cps.nif"):
+      c.checkModule(base & ".destroyer.nif", base & ".cps.nif")
+      inc cpsModules
   for e in t.errors: echo e
   for e in d.errors: echo e
   for e in r.errors: echo e
+  for e in c.errors: echo e
   echo "profcheck: destroyer: ", files.len - 1, " modules, ", t.routines, " routines, ",
        t.destroys, " destroys checked, ", t.errors.len, " errors"
   echo "profcheck: duplifier: ", dupModules, " modules, ", d.temps, " temps and ",
@@ -66,7 +77,10 @@ proc validate(paths, files: seq[string]) =
        r.lowered, " lowered before), ",
        r.checks, " checks, ", r.raises, " ways out, ", r.tries, " tries and ",
        r.fins, " finally copies checked, ", r.errors.len, " errors"
-  if t.errors.len + d.errors.len + r.errors.len > 0: quit 1
+  echo "profcheck: cps: ", cpsModules, " modules, ", c.coroutines, " coroutines (",
+       c.events, " events) and ", c.passiveCalls, " passive calls from normal code checked, ",
+       c.skipped, " routines or statements skipped, ", c.errors.len, " errors"
+  if t.errors.len + d.errors.len + r.errors.len + c.errors.len > 0: quit 1
 
 proc main() =
   var files: seq[string] = @[]

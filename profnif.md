@@ -464,7 +464,9 @@ does restructure it (`try` becomes labels and jumps, `finally` is copied
 onto every exit), but in a way that a model of the exception semantics
 determines: the checker keeps its own stack of `try` frames from the input
 and derives what each `raise`, failing call, `return` and `jmp` must do.
-cps will need the simulation check with cut points.
+cps needs, and gets, the simulation check: the routine and its states are
+run side by side, with transitions between states as silent steps and every
+suspension a cut point where both sides must continue at the same place.
 
 The prior attempt in this direction, the `-d:verifyArc` straight-line RC
 checker hooked into nimony's `src/hexer/pipeline.nim`, is a reminder of what goes wrong
@@ -531,7 +533,9 @@ there was none.
 Prerequisite 3 lands here, since the eraiser must rewrite contracts.
 *Duplifier done (erasure plus move and ownership checks, found nimony#3581).
 Eraiser done: erasure for the success tuple, and the `try` lowering checked
-against the checker's own model of the exception semantics. cps next.*
+against the checker's own model of the exception semantics. cps done for
+`.passive` procs by simulation of routine and state machine; `delay`,
+`delay0`, `suspend` and passive iterators remain (counted as skipped).*
 
 **M4: the heap island.** Leng byte semantics, the symbolic heap, the `seq`
 representation predicate. `seqimpl`'s hooks and primitives proven against

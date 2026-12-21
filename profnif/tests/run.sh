@@ -7,7 +7,8 @@
 set -u
 cd "$(dirname "$0")/.."
 NIMONY=${NIMONY:-../../nimony/bin/nimony}
-WORK=${WORK:-${TMPDIR:-/tmp}/profnif-tests}
+# its own variable: a WORK exported for tvsuite.sh must not get wiped here
+WORK=${TESTWORK:-${TMPDIR:-/tmp}/profnif-tests}
 rm -rf "$WORK"
 mkdir -p "$WORK"
 fails=0
@@ -96,7 +97,7 @@ if NIMONY_PASS_DUMP="$tvdump" "$NIMONY" c --nimcache:"$WORK/nc-owners" examples/
   tvmain="${b%.build.nif}.s.nif"
   suffix=$(basename "${b%.build.nif}")
   if bin/profcheck --tv "$tvmain" "$tvdump"/*.destroyer.nif > "$WORK/tv.log" 2>&1; then
-    echo "ok   destroyer, duplifier and eraiser validated: $(tail -3 "$WORK/tv.log" | sed "s/^profcheck: //" | paste -sd ";" - | sed "s/;/; /g")"
+    echo "ok   destroyer, duplifier, eraiser and cps validated: $(tail -4 "$WORK/tv.log" | sed "s/^profcheck: //" | paste -sd ";" - | sed "s/;/; /g")"
   else
     fail "destroyer validation of examples/tv/owners.nim:"
     cat "$WORK/tv.log"
@@ -158,7 +159,7 @@ if NIMONY_PASS_DUMP="$erdump" "$NIMONY" c --nimcache:"$WORK/nc-raises" examples/
   ermain="${b%.build.nif}.s.nif"
   ersuffix=$(basename "${b%.build.nif}")
   if bin/profcheck --tv "$ermain" "$erdump"/*.destroyer.nif > "$WORK/er.log" 2>&1; then
-    echo "ok   eraiser validated: $(tail -1 "$WORK/er.log" | sed "s/^profcheck: eraiser: //")"
+    echo "ok   eraiser validated: $(grep "^profcheck: eraiser: " "$WORK/er.log" | sed "s/^profcheck: eraiser: //")"
   else
     fail "eraiser validation of examples/tv/raises.nim:"
     cat "$WORK/er.log"
@@ -193,6 +194,52 @@ if NIMONY_PASS_DUMP="$erdump" "$NIMONY" c --nimcache:"$WORK/nc-raises" examples/
   ermutant hoisted 's/(\(ite\n\s*\(lt\S*\n\s*\(i\S* 64\)10\@.*?\)\.\@B\)\n)(\s*\(var\S* :`canRaise\.0.*?)(\n\s*\(asgn\S*\n\s*\(tupat result\.3 1\)\n\s*\(tupat\S* `canRaise\.0 1\))/$2\n$1$3/s' 'does not belong to the statement after it'
 else
   fail "examples/tv/raises.nim does not compile"
+fi
+
+# translation validation of the cps pass: a clean run, then mutated outputs
+cpdump="$WORK/cp-dump"
+mkdir -p "$cpdump"
+if NIMONY_PASS_DUMP="$cpdump" "$NIMONY" c --nimcache:"$WORK/nc-passive" examples/tv/passive.nim > "$WORK/passive.log" 2>&1; then
+  b=$(ls "$WORK"/nc-passive/*.build.nif | head -1)
+  cpmain="${b%.build.nif}.s.nif"
+  cpsuffix=$(basename "${b%.build.nif}")
+  if bin/profcheck --tv "$cpmain" "$cpdump"/*.destroyer.nif > "$WORK/cp.log" 2>&1 &&
+      grep -q "^profcheck: cps: .* 3 coroutines" "$WORK/cp.log"; then
+    echo "ok   cps validated: $(grep "^profcheck: cps: " "$WORK/cp.log" | sed "s/^profcheck: cps: //")"
+  else
+    fail "cps validation of examples/tv/passive.nim:"
+    cat "$WORK/cp.log"
+  fi
+  # cpmutant NAME PERL-SUBSTITUTION EXPECTED-MESSAGE: a mutated cps output
+  cpmutant() {
+    d="$WORK/cp-$1"
+    mkdir -p "$d"
+    cp "$cpdump/$cpsuffix.lambdalift.nif" "$cpdump/$cpsuffix.eraiser.nif" \
+       "$cpdump/$cpsuffix.duplifier.nif" "$cpdump/$cpsuffix.destroyer.nif" "$d/"
+    perl -0pe "$2" "$cpdump/$cpsuffix.cps.nif" > "$d/$cpsuffix.cps.nif"
+    if cmp -s "$cpdump/$cpsuffix.cps.nif" "$d/$cpsuffix.cps.nif"; then
+      fail "cps mutant $1 did not change the output"
+    elif bin/profcheck --tv "$cpmain" "$d/$cpsuffix.destroyer.nif" > "$d/log" 2>&1; then
+      fail "cps mutant $1 was accepted"
+    elif grep -q -- "$3" "$d/log"; then
+      echo "ok   cps mutant $1: $(grep -m1 -- "$3" "$d/log" | sed 's/.*Error: cps: //')"
+    else
+      fail "cps mutant $1 rejected for another reason:"
+      cat "$d/log"
+    fi
+  }
+  cpmutant tostate 's/\)main`s5\.0\.\)\)/)main`s7.0.))/' 'does not do what the input does'
+  cpmutant skiploop 's/\(call main`s1\.0\. `this\.0\)\)\)\)/(call main`s3.0. `this.0))))/' 'does not do what the input does'
+  cpmutant cond 's/\(lt(\S*\s*\(i\S* 64\)4\S*\s*\(dot\S*\s*\(deref `this\.0\)a`f\.5\.\)\))/(le$1/' 'does not do what the input does'
+  cpmutant slot 's/(\(addr\S*\s*\(dot\S*\s*\(deref `this\.0\))a`f\.5\./$1total`f.3./' 'does not do what the input does'
+  cpmutant noparam 's/\(kv n`f\.2\. n\.0\)//' 'is not copied into the frame'
+  cpmutant nocaller 's/(\(kv n`f\.2\. n\.0\)\s*)\(kv caller\.0 `caller\.0 1\)/$1/' 'does not keep its result slot and caller'
+  cpmutant noexit 's/\(call\S* deallocFrame\.0\.sysvq0asl\s*\(cast\s*\(ptr CoroutineBase\.0\.sysvq0asl\)`this\.0\)\)(\s*\(ret\S* `tmpCaller\.2\))/$1/' 'does not do what the input does'
+  cpmutant nodrive 's/\(call\S* complete\.0\.sysvq0asl `contVar\.0\)//' 'is not run to completion'
+  cpmutant frame 's/\(sizeof(\S*) main`coro\.0\.\)/(sizeof$1 io`coro.0.)/' 'does not allocate the frame'
+  cpmutant total 's/(\(deref `this\.0\)total`f\.3\.\))0\)/${1}1)/' 'does not do what the input does'
+else
+  fail "examples/tv/passive.nim does not compile"
 fi
 
 if [ $fails -ne 0 ]; then
