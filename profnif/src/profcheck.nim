@@ -78,8 +78,7 @@ proc validate(paths, files: seq[string]) =
        r.checks, " checks, ", r.raises, " ways out, ", r.tries, " tries and ",
        r.fins, " finally copies checked, ", r.errors.len, " errors"
   echo "profcheck: cps: ", cpsModules, " modules, ", c.coroutines, " coroutines (",
-       c.events, " events) and ", c.passiveCalls, " passive calls from normal code checked, ",
-       c.skipped, " routines or statements skipped, ", c.errors.len, " errors"
+       c.events, " events) and ", c.passiveCalls, " passive calls from normal code checked, ", c.errors.len, " errors"
   if t.errors.len + d.errors.len + r.errors.len + c.errors.len > 0: quit 1
 
 proc main() =

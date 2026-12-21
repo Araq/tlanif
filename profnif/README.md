@@ -118,7 +118,10 @@ passive routines used as values replaced by their `init` wrappers, and
 passive and closure iterator types given the wrapper's signature. `delay`
 must set up the callee's frame with nobody to resume; `delay()` must name
 the state after the next suspension point, where a following `suspend`
-parks. Passive iterators are counted as skipped.
+parks. A passive iterator is a coroutine whose `yield` hands control to the
+loop; a `for` loop over one is checked against what `corofor` means in
+terms of `system.Join` (`attach`, then `iterSwitch` or `iterNext`, leave
+when `iterFinished`, else the body).
 
 ## Specifications
 

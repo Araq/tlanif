@@ -49,8 +49,16 @@
 ## continuation, so the simulation goes on at its state. A bare `suspend`
 ## hands the next state to the trampoline.
 ##
-## Not validated yet, and counted as skipped: passive iterators and the
-## loops over them.
+## A passive iterator is a coroutine like any other; its `yield` hands
+## control to the loop (`iterYield(this.caller, (R`sK, this))`), a cut point
+## like a passive call. A `for` loop over one is checked against the
+## expansion `corofor` means in terms of `system.Join`: `attach(addr cell,
+## ITER`init(args…, (nil, nil)))`, then repeatedly let the iterator run
+## (`iterSwitch`, a suspension point, in a coroutine; `iterNext` in normal
+## code), leave the loop when `iterFinished`, else run the body.
+##
+## A comparison of passive iterator values may keep the source's operand
+## type: both are plain function pointers.
 
 import std / [tables, sets, strutils, assertions, os]
 import ir, typer, tvdup
@@ -65,6 +73,9 @@ type
     idx: int         ## its next kid
     stop: int        ## kids `idx ..< stop`; -1: to the end
     loop: bool       ## a `(loop …)`: the end goes back to the start
+    cf: bool         ## a `(corofor CALL BODY)` of the input, `idx` its phase:
+                     ## 0 attach, 1 switch to the iterator, 2 test whether
+                     ## it finished, 3 the body ran
 
   Pc = seq[Frame]
 
@@ -75,7 +86,8 @@ type
 
 
   EvKind = enum
-    EvStmt, EvBranch, EvExit, EvSuspend, EvResume, EvStuck
+    EvStmt, EvBranch, EvExit, EvSuspend, EvResume, EvYield,
+    EvCfInit, EvCfSwitch, EvStuck
 
   Ev = object
     kind: EvKind
@@ -87,6 +99,8 @@ type
     labels: seq[Cursor]  ## EvBranch: the `of` ranges, nil for `else`
     crossed: bool    ## went through a transition to another state proc
     isRaise: bool    ## EvExit: by a `raise`
+    cfTest: bool     ## EvBranch: whether a `corofor`'s iterator finished;
+                     ## `node` is the `corofor`
     why: string      ## EvStuck
 
   TvCps* = object
@@ -95,7 +109,6 @@ type
     ty*: Typer
     coroutines*: int     ## coroutines validated
     events*: int         ## paired events
-    skipped*: int        ## routines and statements not validated (see above)
     passiveCalls*: int   ## passive calls from normal code
     module: string
     isSystem: bool
@@ -227,14 +240,6 @@ proc passiveCallOf(t: var TvCps; x: Cursor): Cursor =
   elif t.isPassiveCall(x):
     result = x
 
-proc usesSuspension(n: Cursor): bool =
-  ## A passive iterator loop: not validated yet.
-  if n.kind != TagLit: return false
-  if tag(n) in ["corofor", "yld"]: return true
-  for x in kids(n):
-    if usesSuspension(x): return true
-  result = false
-
 # ---------------------------------------------------------------- comparison
 
 proc thisField(t: TvCps; b: Cursor): SymId =
@@ -307,6 +312,13 @@ proc ex(t: var TvCps; a, b: Cursor): bool =
     if b.isTag("expr") and kids(b).len == 2 and not a.isTag("expr"):
       return t.coroTemp(a, b)
     # (a bare `(delay)` names the magic in system's declarations)
+    if isCall(a) and kids(a).len == 1 and t.sysSym(kid(a, 0), "iterCancelled"):
+      # asks about this frame
+      result = isCall(b) and kids(b).len == 2 and t.sysSym(kid(b, 0), "iterCancelled") and
+               kid(b, 1).isTag("cast") and kid(kid(b, 1), 1).kind == Symbol and
+               t.p.symName(kid(kid(b, 1), 1).symId) == "`this.0"
+      if not result: discard t.miss(a, b)
+      return result
     if a.isTag("delay0") and not b.isTag("delay0"):
       return t.delay0(b)
     if a.isTag("delay") and kids(a).len > 0:
@@ -321,6 +333,11 @@ proc ex(t: var TvCps; a, b: Cursor): bool =
                kid(b, 1).isTag("ref") and t.sysSym(kid(kid(b, 1), 0), "RootObj")
       if not result: discard t.miss(a, b)
       return result
+    if (a.isTag("eq") or a.isTag("neq")) and kids(a).len == 3 and kids(b).len == 3 and
+        a.cursorTagId == b.cursorTagId and kid(a, 0).isTag("itertype") and eqTree(kid(a, 0), kid(b, 0)):
+      # cps leaves the operand type of a comparison of passive iterator
+      # values as written; both are plain function pointers
+      return t.ex(kid(a, 1), kid(b, 1)) and t.ex(kid(a, 2), kid(b, 2))
     if a.isTag("methods"):
       # a type's method table names the methods: the vtables pass makes
       # the slots
@@ -489,7 +506,7 @@ proc index(t: var TvCps; n: Cursor): int =
 proc key(pc: Pc): string =
   result = ""
   for f in pc:
-    result.add $f.list & ":" & $f.idx & ":" & $f.stop & (if f.loop: "L" else: "") & "/"
+    result.add $f.list & ":" & $f.idx & ":" & $f.stop & (if f.loop: "L" elif f.cf: "C" else: "") & "/"
 
 proc startOf(t: TvCps; body: int): Pc = @[Frame(list: body, idx: 0, stop: -1)]
 
@@ -525,6 +542,10 @@ proc stepOutStmt(t: var TvCps; pc: var Pc; id: int; ev: var Ev): bool =
       # a transition to another state
       pc = t.startOf(t.states.getOrDefault(t.qual(kid(v, 0).symId)))
       ev.crossed = true
+      return true
+    if isCall(v) and kids(v).len == 3 and t.sysSym(kid(v, 0), "iterYield"):
+      # a passive iterator's `yield`: to the loop, which resumes it
+      ev = Ev(kind: EvYield, node: t.kidIds[id][0], pc: pc, crossed: ev.crossed)
       return true
     if v.isTag("oconstr") and t.sysSym(kid(v, 0), "Continuation"):
       # a `suspend`: back to the trampoline, to go on or to park
@@ -582,6 +603,26 @@ proc step(t: var TvCps; pc0: Pc; isOut: bool): Ev =
       if isOut: return Ev(kind: EvStuck, why: "a state ends without a transition", crossed: result.crossed)
       return Ev(kind: EvExit, node: -1, pc: pc, crossed: result.crossed)
     let top = pc[^1]
+    if top.cf:
+      # the expansion of `corofor` in terms of `system.Join`
+      case top.idx
+      of 0:
+        pc[^1].idx = 1
+        return Ev(kind: EvCfInit, node: top.list, pc: pc, crossed: result.crossed)
+      of 1:
+        pc[^1].idx = 2
+        return Ev(kind: EvCfSwitch, node: top.list, pc: pc, crossed: result.crossed)
+      of 2:
+        var done = pc
+        discard done.pop()
+        var body = pc
+        body[^1].idx = 3
+        body.add Frame(list: top.list, idx: 1, stop: 2)
+        return Ev(kind: EvBranch, node: top.list, cfTest: true, alts: @[done, body],
+                  labels: @[default(Cursor), default(Cursor)], crossed: result.crossed)
+      else:
+        pc[^1].idx = 1
+        continue
     let ks = t.kidIds[top.list]
     let stop = if top.stop < 0: ks.len else: top.stop
     if top.idx >= stop:
@@ -602,6 +643,10 @@ proc step(t: var TvCps; pc0: Pc; isOut: bool): Ev =
       pc.add Frame(list: id, idx: 1, stop: 2)
     of "loop":
       pc.add Frame(list: id, idx: 0, stop: -1, loop: true)
+    of "corofor":
+      if isOut: return Ev(kind: EvStuck, why: "a `corofor` is left in a coroutine", node: id,
+                          crossed: result.crossed)
+      pc.add Frame(list: id, idx: 0, stop: -1, cf: true)
     of "lab":
       discard
     of "jmp":
@@ -610,10 +655,10 @@ proc step(t: var TvCps; pc0: Pc; isOut: bool): Ev =
         return Ev(kind: EvStuck, why: "a jump to a label that is not in scope", node: id,
                   crossed: result.crossed)
     of "continue":
-      while pc.len > 0 and not pc[^1].loop: discard pc.pop()
+      while pc.len > 0 and not (pc[^1].loop or pc[^1].cf): discard pc.pop()
       if pc.len == 0:
         return Ev(kind: EvStuck, why: "`continue` outside a loop", node: id, crossed: result.crossed)
-      pc[^1].idx = 0
+      pc[^1].idx = (if pc[^1].cf: 1 else: 0)
     of "ite":
       var a = pc
       a.add Frame(list: id, idx: 1, stop: 2)
@@ -716,6 +761,37 @@ proc suspension(t: var TvCps; a: Cursor; call: Cursor; nextIn: var Pc; nextOut: 
   nextOut = t.startOf(t.states.getOrDefault(k))
   result = true
 
+proc cellOf(cf: Cursor): Cursor =
+  ## `(corofor (call ITER args… (haddr v) (haddr cell)) BODY)`: `cell`
+  let c = kid(cf, 0)
+  result = kids(c)[^1]
+  if result.isTag("haddr") or result.isTag("addr"): result = kid(result, 0)
+
+proc iterOp(t: var TvCps; cf, b: Cursor; op: string): bool =
+  ## `(call op (addr CELL) …)` on the loop's `Join` cell
+  result = isCall(b) and kids(b).len >= 2 and t.sysSym(kid(b, 0), op) and
+           (kid(b, 1).isTag("addr") or kid(b, 1).isTag("haddr")) and t.ex(cellOf(cf), kid(kid(b, 1), 0))
+
+proc cfInit(t: var TvCps; cf, b: Cursor): bool =
+  ## `attach(addr cell, ITER`init(args…, addr v, (nil, nil)))` for the
+  ## input's `(call ITER args… (haddr v) (haddr cell))`
+  let ic = kid(cf, 0)
+  let ka = kids(ic)
+  result = false
+  if not (isCall(b) and kids(b).len == 3 and t.sysSym(kid(b, 0), "attach")): return
+  let cell = kid(b, 1)
+  if not ((cell.isTag("haddr") or cell.isTag("addr")) and t.ex(cellOf(cf), kid(cell, 0))): return
+  let c = kid(b, 2)
+  let kc = kids(c)
+  if not (isCall(c) and kc.len == ka.len and t.nilCont(kc[^1])): return
+  let it = ka[0]
+  if it.kind == Symbol and t.isPassiveRoutine(it.symId):
+    if not (kc[0].kind == Symbol and t.qual(kc[0].symId) == t.helperName(it.symId, "init")): return
+  elif not t.ex(it, kc[0]): return
+  for i in 1 ..< ka.len - 1:
+    if not t.ex(ka[i], kc[i]): return
+  result = true
+
 proc simulate(t: var TvCps; startIn, startOut: Pc): bool =
   var work: seq[Pair] = @[Pair(a: startIn, b: startOut, d: initHashSet[SymId](), park: "")]
   var seen = initHashSet[string]()
@@ -736,7 +812,8 @@ proc simulate(t: var TvCps; startIn, startOut: Pc): bool =
     if eb.kind == EvStuck:
       t.fail = (default(Cursor), t.nodes[max(eb.node, 0)])
       return t.why(eb.why)
-    if ea.kind in {EvStmt, EvBranch} and eb.kind in {EvStmt, EvBranch, EvSuspend, EvResume} and
+    if ea.kind in {EvStmt, EvBranch, EvCfInit, EvCfSwitch} and
+        eb.kind in {EvStmt, EvBranch, EvSuspend, EvResume, EvYield} and
         not t.samePragmas(ea.pc, eb.pc):
       return false
     let an = if ea.node >= 0: t.nodes[ea.node] else: default(Cursor)
@@ -754,6 +831,23 @@ proc simulate(t: var TvCps; startIn, startOut: Pc): bool =
           return t.miss(a, bn)
         # a pending `delay()` stays pending: only `suspend` parks
         work.add Pair(a: nextIn, b: nextOut, d: initHashSet[SymId](), park: t.park)
+      elif a.isTag("yld"):
+        # `this.res[] = v` unless the value is in place already, then to
+        # the loop, resuming at the next state
+        var eb = eb
+        var bn = bn
+        let v = kid(a, 0)
+        if not (v.isDot or (v.kind == Symbol and v.symId == t.resultSym)):
+          if not (eb.kind == EvStmt and bn.isTag("asgn") and t.isResultSlot(kid(bn, 0)) and t.ex(v, kid(bn, 1))):
+            return t.miss(a, bn) or t.why("a `yield` does not store its value in the result slot")
+          eb = t.step(eb.pc, true)
+          bn = if eb.node >= 0: t.nodes[eb.node] else: default(Cursor)
+        if eb.kind != EvYield or not t.baseField(kid(bn, 1), "caller.0"):
+          return t.miss(a, bn) or t.why("a `yield` does not hand control to the loop")
+        let k = t.contState(kid(bn, 2))
+        if k.len == 0 or (t.park.len > 0 and t.park != k):
+          return t.miss(a, bn) or t.why("a `yield` does not resume after itself")
+        work.add Pair(a: ea.pc, b: t.startOf(t.states.getOrDefault(k)), d: initHashSet[SymId](), park: t.park)
       elif a.isTag("suspend"):
         # parks after a `delay()`: whoever holds that continuation resumes
         # at its state; else hands the next state to the trampoline
@@ -787,7 +881,10 @@ proc simulate(t: var TvCps; startIn, startOut: Pc): bool =
     of EvBranch:
       if eb.kind != EvBranch or ea.alts.len != eb.alts.len:
         return t.miss(an, bn)
-      if not t.ex(an, bn): return false
+      if ea.cfTest:
+        if not t.iterOp(an, bn, "iterFinished"):
+          return t.miss(an, bn) or t.why("the loop over a passive iterator does not stop when it finished")
+      elif not t.ex(an, bn): return false
       for i in 0 ..< ea.alts.len:
         let la = ea.labels[i]
         let lb = eb.labels[i]
@@ -822,6 +919,20 @@ proc simulate(t: var TvCps; startIn, startOut: Pc): bool =
       if eb.kind != EvExit:
         return t.miss(default(Cursor), bn) or
                t.why("the routine ends but its coroutine does not return to the caller")
+    of EvCfInit:
+      if eb.kind != EvStmt or not t.cfInit(an, bn):
+        return t.miss(an, bn) or t.why("the loop does not set up its passive iterator")
+      work.add Pair(a: ea.pc, b: eb.pc, d: t.d, park: t.park)
+    of EvCfSwitch:
+      # the iterator runs to its next `yield` or its end, then the loop
+      # goes on in its own next state
+      if eb.kind != EvSuspend or not isCall(bn) or kids(bn).len != 3 or
+          not t.iterOp(an, bn, "iterSwitch"):
+        return t.miss(an, bn) or t.why("the loop does not switch to its passive iterator")
+      let k = t.contState(kid(bn, 2))
+      if k.len == 0 or (t.park.len > 0 and t.park != k):
+        return t.miss(an, bn) or t.why("the loop does not go on after its passive iterator ran")
+      work.add Pair(a: ea.pc, b: t.startOf(t.states.getOrDefault(k)), d: initHashSet[SymId](), park: t.park)
     else:
       return t.why("unexpected event")
   result = true
@@ -1040,6 +1151,30 @@ proc driven(t: var TvCps; x, ic: Cursor; ys: seq[Cursor]; j: var int): bool =
   inc t.passiveCalls
   result = true
 
+proc normalCorofor(t: var TvCps; x: Cursor; ys: seq[Cursor]; j: var int): bool =
+  ## `attach(addr cell, ITER`init(…)); (loop (scope (ite (not iterNext(addr
+  ## cell)) (stmts (jmp E)) .) BODY (continue .))); (lab :E)`
+  result = false
+  if j + 2 >= ys.len: return t.miss(x, default(Cursor))
+  if not t.cfInit(x, ys[j]): return t.miss(x, ys[j]) or t.why("the loop does not set up its passive iterator")
+  let lp = ys[j+1]
+  let lab = ys[j+2]
+  let sc = if lp.isTag("loop") and kids(lp).len == 1: kid(lp, 0) else: default(Cursor)
+  if sc.cursorIsNil or not sc.isTag("scope") or kids(sc).len != 3 or not lab.isTag("lab"):
+    return t.miss(x, lp)
+  let test = kid(sc, 0)
+  let cont = kid(sc, 2)
+  var ok = test.isTag("ite") and kid(test, 0).isTag("not") and t.iterOp(x, kid(kid(test, 0), 0), "iterNext") and
+           kid(test, 2).isDot and cont.isTag("continue")
+  if ok:
+    let th = flatKids(kid(test, 1))
+    ok = th.len == 1 and th[0].isTag("jmp") and kid(th[0], 0).kind == Symbol and
+         kid(lab, 0).kind == SymbolDef and kid(th[0], 0).symId == kid(lab, 0).symId
+  if not ok: return t.miss(x, lp) or t.why("the loop over a passive iterator does not stop when it finished")
+  if not t.normalEx(kid(x, 1), kid(sc, 1)): return false
+  j += 3
+  result = true
+
 proc normalStmt(t: var TvCps; x: Cursor; ys: seq[Cursor]; j: var int): bool =
   let y = ys[j]
   if x.isTag("template") or x.isTag("macro"):
@@ -1052,8 +1187,8 @@ proc normalStmt(t: var TvCps; x: Cursor; ys: seq[Cursor]; j: var int): bool =
       return t.miss(x, y)
     inc j
     if hasPragma(r.pragmas, "passive"):
-      if r.typevars.isTag("typevars") or r.body.isDot or x.isTag("iterator") or usesSuspension(r.body):
-        inc t.skipped
+      if r.typevars.isTag("typevars") or r.body.isDot:
+        # never compiled, or nothing to transform
         return true
       let saved = t.routine
       result = t.coroutine(x, y)
@@ -1061,9 +1196,6 @@ proc normalStmt(t: var TvCps; x: Cursor; ys: seq[Cursor]; j: var int): bool =
       return result
     # a generic routine is never compiled: only its instances are
     if r.typevars.isTag("typevars"): return true
-    if usesSuspension(r.body):
-      inc t.skipped
-      return true
     # an ordinary routine: its header may mention passive proc types
     let saved = t.routine
     t.routine = t.p.baseName(r.name)
@@ -1080,10 +1212,8 @@ proc normalStmt(t: var TvCps; x: Cursor; ys: seq[Cursor]; j: var int): bool =
     result = t.normalEx(ka[8], kb[8])
     if result: t.routine = saved
     return result
-  if usesSuspension(x):
-    inc t.skipped
-    inc j
-    return true
+  if x.isTag("corofor"):
+    return t.normalCorofor(x, ys, j)
   let ic = t.passiveCallOf(x)
   if not ic.cursorIsNil:
     return t.driven(x, ic, ys, j)

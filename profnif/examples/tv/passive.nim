@@ -42,6 +42,26 @@ proc drive(c: Continuation) =
   var c = c
   while not stopping(c): c = advance(c)
 
+# a passive iterator, looped over from a coroutine and from normal code
+iterator upto(n: int): int {.passive.} =
+  var i = 0
+  while i < n:
+    yield i
+    inc i
+
+proc sumUp(n: int): int {.passive.} =
+  result = 0
+  for x in upto(n):
+    result = result + io(x)
+
+proc printUp(n: int) =
+  for x in upto(n):
+    if x == 2: break
+    echo "up ", x
+
+echo sumUp(4)
+printUp(5)
+
 drive(delay waiter(3))
 drive(parked)
 
