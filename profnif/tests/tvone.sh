@@ -17,7 +17,11 @@ if [ -z "$b" ] || ! ls "$d"/dump/*.destroyer.nif > /dev/null 2>&1; then
   echo "nodump" > "$d/result"
   exit 0
 fi
-if "$PROFCHECK" --tv "${b%.build.nif}.s.nif" "$d"/dump/*.destroyer.nif > "$d/tv.log" 2>&1; then
+# plugins are built with stdlib-cache variants of their own: their types
+# live there
+paths=""
+for v in "$WORK"/stdcache/*/bin/*/; do paths="$paths --path:$v"; done
+if "$PROFCHECK" --tv $paths "${b%.build.nif}.s.nif" "$d"/dump/*.destroyer.nif > "$d/tv.log" 2>&1; then
   echo "ok $(tail -1 "$d/tv.log")" > "$d/result"
 else
   echo "errors $f" > "$d/result"

@@ -36,6 +36,23 @@ Both exit with 1 and report `file(line, col) Error: ...` for every
 obligation without an accepted proof. `profnif --trace:vc.N` prints the
 search for one obligation.
 
+## Translation validation (M2, started)
+
+`profcheck --tv` checks runs of hexer's destroyer. nimony writes the input
+and output of every hexer pass when `NIMONY_PASS_DUMP` names a directory:
+
+```
+NIMONY_PASS_DUMP=dump nimony c --nimcache:nc prog.nim
+bin/profcheck --tv nc/<module>.s.nif dump/*.destroyer.nif
+```
+
+For each module, the output with the destroyer's insertions (`=destroy`
+calls, the `exitExc` save/restore, lifted hooks) erased must be its input,
+and every owned local must be destroyed exactly once on every path and not
+used afterwards. Which types own something is decided from the types, not
+taken from the destroyer. `tests/tvsuite.sh FILES` runs this over a test
+suite.
+
 ## Specifications
 
 `std/leanspec` declares the specification functions (`sortedRange`,

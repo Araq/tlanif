@@ -50,6 +50,7 @@ type
     routines*: int             ## routines whose linearity was checked
     destroys*: int             ## destroy calls checked
     ownCache: Table[SymId, bool]
+    missing*: HashSet[SymId]   ## types whose declaration was not found
     inProgress: HashSet[SymId]
     module: string
     # per routine
@@ -63,6 +64,12 @@ type
     types: Table[SymId, Cursor] ## owned local -> its type
     byAddr: HashSet[SymId]     ## destroyed through its address: may be clobbered
     inputRoutines: HashSet[SymId]
+    log: seq[(SymId, bool)]    ## erasure: (routine, inserted?) per destroy call
+    inRoutine: seq[SymId]      ## erasure: the routines being aligned
+    quiet: int                 ## erasure: inside a subtree linearity skips
+    origins: Table[SymId, seq[bool]] ## routine -> inserted? per destroy call
+    originIdx: int
+    origin: seq[bool]          ## the current routine's
 
 proc err(t: var Tv; n: Cursor; msg: string) =
   var w = infoStr(n)
@@ -84,7 +91,9 @@ proc ownedType(t: var Tv; n: Cursor): bool =
     t.inProgress.incl s
     let d = t.p.decl(s)
     var r = false
-    if not d.cursorIsNil and d.isTag("type"):
+    if d.cursorIsNil:
+      t.missing.incl s
+    elif d.isTag("type"):
       let k = kids(d)
       if k.len >= 5:
         # any lifecycle hook makes a type a resource: the lifter derives the
@@ -114,7 +123,7 @@ proc ownedType(t: var Tv; n: Cursor): bool =
         elif x.isTag("kv"):
           if t.ownedType(kid(x, 1)): return true     # a named field
         elif t.ownedType(x): return true
-    of "array", "distinct", "sink":
+    of "array", "distinct", "sink", "owned":
       result = t.ownedType(kid(n, 0))
     of "proctype":
       for x in kids(n):
@@ -201,6 +210,11 @@ proc flatKids(n: Cursor): seq[Cursor] =
 
 proc sameTree(t: var Tv; a, b: Cursor; where: var Cursor): bool
 
+proc note(t: var Tv; inserted: bool) =
+  ## Logs where a destroy call of the output comes from, for linearity.
+  if t.quiet == 0:
+    t.log.add ((if t.inRoutine.len > 0: t.inRoutine[^1] else: NoSym), inserted)
+
 proc sameList(t: var Tv; xs, ys: seq[Cursor]; atRoot: bool; parent: Cursor;
               where: var Cursor): bool =
   ## `ys` is `xs` with inserted statements.
@@ -210,22 +224,31 @@ proc sameList(t: var Tv; xs, ys: seq[Cursor]; atRoot: bool; parent: Cursor;
   result = true
   while j < ys.len:
     var w = parent
+    let mark = t.log.len
+    var h = NoSym
+    var a = NoSym
+    var byAddr = false
+    let isDestroy = t.destroyArg(ys[j], h, a, byAddr)
     if i < xs.len and t.sameTree(xs[i], ys[j], w):
+      if isDestroy: t.note(false)
       inc i
       inc j
       afterSave = false
-    elif t.injected(ys[j], afterSave):
-      inc j
-    elif atRoot and i >= xs.len and ys[j].kind == TagLit and isRoutineTag(tag(ys[j])):
-      inc j     # a lifted hook
     else:
-      # descend into the matching statement for a precise location
-      if i < xs.len and xs[i].kind == TagLit and ys[j].kind == TagLit and
-          xs[i].cursorTagId == ys[j].cursorTagId:
-        where = w
+      t.log.setLen mark
+      if t.injected(ys[j], afterSave):
+        if isDestroy: t.note(true)
+        inc j
+      elif atRoot and i >= xs.len and ys[j].kind == TagLit and isRoutineTag(tag(ys[j])):
+        inc j     # a lifted hook
       else:
-        where = ys[j]
-      return false
+        # descend into the matching statement for a precise location
+        if i < xs.len and xs[i].kind == TagLit and ys[j].kind == TagLit and
+            xs[i].cursorTagId == ys[j].cursorTagId:
+          where = w
+        else:
+          where = ys[j]
+        return false
   if i < xs.len:
     where = (if ys.len > 0: ys[^1] else: parent)
     result = false
@@ -240,7 +263,15 @@ proc sameTree(t: var Tv; a, b: Cursor; where: var Cursor): bool =
       where = b
       result = false
     else:
+      let tg = tag(b)
+      let first = sub(b)
+      let routine = isRoutineTag(tg) and first.kind == SymbolDef
+      let quiet = tg in ["type", "template", "macro", "pragmas", "importc"]
+      if routine: t.inRoutine.add first.symId
+      if quiet: inc t.quiet
       result = t.sameList(flatKids(a), flatKids(b), false, b, where)
+      if routine: discard t.inRoutine.pop
+      if quiet: dec t.quiet
   of Symbol, SymbolDef: result = a.symId == b.symId
   of IntLit: result = a.intVal == b.intVal
   of UIntLit: result = a.uintVal == b.uintVal
@@ -306,9 +337,9 @@ proc declare(t: var Tv; f: var Flow; n: Cursor) =
   t.walk(f, k[4])
   let s = k[0].symId
   t.locals.incl s
+  t.types[s] = k[3]
   if t.isExitExc(s) or not t.ownedType(k[3]): return
   t.hooks[s] = t.typeHook(k[3])
-  t.types[s] = k[3]
   if t.scopes.len > 0 and s notin t.scopes[^1].locals: t.scopes[^1].locals.add s
   if f.dead: return
   if f.st.getOrDefault(s, Dead) == Live and f.st.hasKey(s):
@@ -329,7 +360,9 @@ proc destroy(t: var Tv; f: var Flow; n: Cursor; hook, s: SymId) =
   elif s in t.cursors:
     discard "the duplifier's `=destroy` of an overwritten value"
   elif s in t.locals and s notin t.hooks:
-    t.err n, "destroys " & t.name(s) & ", whose type owns nothing"
+    let typ = t.types.getOrDefault(s)
+    t.err n, "destroys " & t.name(s) & ", whose type owns nothing: " &
+             (if typ.cursorIsNil: "?" else: toString(typ).replace("\n", " "))
   elif s in t.locals:
     t.err n, "destroys " & t.name(s) & " outside of its scope"
 
@@ -348,6 +381,19 @@ proc plainComponent(t: var Tv; s: SymId; i: int): bool =
       let c = if k[i].isTag("kv"): kid(k[i], 1) elif k[i].isTag("fld"): kid(k[i], 3) else: k[i]
       result = not t.ownedType(c)
 
+proc plainField(t: var Tv; s: SymId; field: SymId): bool =
+  ## Does field `field` of the object local `s` own nothing?
+  result = false
+  var typ = t.types.getOrDefault(s)
+  if typ.cursorIsNil or typ.kind != Symbol: return
+  let d = t.p.decl(typ.symId)
+  if d.cursorIsNil or not d.isTag("type"): return
+  var body = kid(d, 4)
+  if not body.isTag("object"): return
+  for x in kids(body):
+    if x.isTag("fld") and kid(x, 0).isSym and kid(x, 0).symId == field:
+      return hasPragma(kid(x, 2), "cursor") or not t.ownedType(kid(x, 3))
+
 proc walk(t: var Tv; f: var Flow; n: Cursor) =
   case n.kind
   of Symbol:
@@ -363,15 +409,25 @@ proc walk(t: var Tv; f: var Flow; n: Cursor) =
       if k.len >= 5:
         if k[0].kind == SymbolDef and tg in ["cursor", "result"]:
           t.locals.incl k[0].symId
-          if tg == "cursor": t.cursors.incl k[0].symId
+          # the duplifier destroys an overwritten `result` or cursor target
+          t.cursors.incl k[0].symId
         t.walk(f, k[4])
     of "call":
       var h = NoSym
       var a = NoSym
       var byAddr = false
       if t.destroyArg(n, h, a, byAddr):
-        if byAddr: t.byAddr.incl a
-        t.destroy(f, n, h, a)
+        var inserted = true
+        if t.originIdx < t.origin.len:
+          inserted = t.origin[t.originIdx]
+          inc t.originIdx
+        if inserted:
+          if byAddr: t.byAddr.incl a
+          t.destroy(f, n, h, a)
+        elif not f.dead and f.st.getOrDefault(a, Live) == Dead and f.st.hasKey(a):
+          # the program's own destroy, or the duplifier's before an
+          # assignment: to the destroyer it is a use of the local
+          t.err n, t.name(a) & " is used after its destroy"
       else: t.walkKids(f, n)
     of "asgn":
       # the duplifier lowers `x = v` to `=destroy(x); x = v`: an owned local
@@ -391,6 +447,16 @@ proc walk(t: var Tv; f: var Flow; n: Cursor) =
       if k.len == 2 and k[0].kind == Symbol and k[1].kind == IntLit and
           f.st.getOrDefault(k[0].symId, Live) == Dead and k[0].symId notin t.byAddr and
           t.plainComponent(k[0].symId, int(k[1].intVal)):
+        discard
+      else:
+        t.walkKids(f, n)
+    of "dot":
+      # the same for a field of an object: `raise w.status` reads the error
+      # code of a destroyed `w`
+      let k = kids(n)
+      if k.len >= 2 and k[0].kind == Symbol and k[1].kind == Symbol and
+          f.st.getOrDefault(k[0].symId, Live) == Dead and k[0].symId notin t.byAddr and
+          t.plainField(k[0].symId, k[1].symId):
         discard
       else:
         t.walkKids(f, n)
@@ -516,8 +582,10 @@ proc walk(t: var Tv; f: var Flow; n: Cursor) =
   else:
     discard
 
-proc checkBody(t: var Tv; body: Cursor; params: Cursor; hasParams: bool) =
+proc checkBody(t: var Tv; body: Cursor; params: Cursor; hasParams: bool; routine: SymId) =
   var f = Flow()
+  t.origin = t.origins.getOrDefault(routine)
+  t.originIdx = 0
   t.scopes = @[]
   t.pending = initTable[SymId, Flow]()
   t.loops = @[]
@@ -552,7 +620,7 @@ proc checkRoutines(t: var Tv; n: Cursor) =
           r.body.isTag("stmts"):
         t.routine = t.p.baseName(r.name)
         inc t.routines
-        t.checkBody(r.body, r.params, true)
+        t.checkBody(r.body, r.params, true, r.name)
         t.routine = ""
         t.checkRoutines(r.body)
     elif x.kind == TagLit and tag(x) in ["stmts", "scope", "ite", "loop", "elif", "else",
@@ -567,16 +635,28 @@ proc collectRoutines(t: var Tv; n: Cursor) =
         if k.kind == SymbolDef: t.inputRoutines.incl k.symId
       t.collectRoutines(x)
 
-proc checkModule*(t: var Tv; inputFile, outputFile: string) =
+proc loadPair*(t: var Tv; inputFile, outputFile: string): (Cursor, Cursor) =
+  ## Loads and indexes a module's input and output: load every module before
+  ## checking any, so the types of all of them are known.
+  result = (t.p.loadFile(inputFile), t.p.loadFile(outputFile))
+
+proc checkModule*(t: var Tv; files: (Cursor, Cursor); outputFile: string) =
   t.module = outputFile
-  let a = t.p.loadFile(inputFile)
-  let b = t.p.loadFile(outputFile)
+  let (a, b) = files
   var where = default(Cursor)
+  t.log = @[]
+  t.inRoutine = @[]
+  t.quiet = 0
   if not t.sameList(flatKids(a), flatKids(b), true, b, where):
     t.err where, "the output differs from the input by more than inserted destroys"
+  t.origins = initTable[SymId, seq[bool]]()
+  for (r, ins) in t.log:
+    var o = t.origins.getOrDefault(r)
+    o.add ins
+    t.origins[r] = o
   t.inputRoutines = initHashSet[SymId]()
   t.collectRoutines(a)
   # module-level statements form a scope of their own
   t.routine = ""
-  t.checkBody(b, b, false)
+  t.checkBody(b, b, false, NoSym)
   t.checkRoutines(b)

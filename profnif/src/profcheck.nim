@@ -23,11 +23,17 @@ proc usage() {.noreturn.} =
 
 proc validate(paths, files: seq[string]) =
   var t = Tv(p: openProgram(files[0], paths))
+  var mods: seq[(Cursor, Cursor)] = @[]
   for i in 1 ..< files.len:
     let outFile = files[i]
     if not outFile.endsWith(".destroyer.nif"): usage()
     let inFile = outFile.substr(0, outFile.len - len(".destroyer.nif") - 1) & ".duplifier.nif"
-    t.checkModule(inFile, outFile)
+    mods.add t.loadPair(inFile, outFile)
+  for i in 0 ..< mods.len:
+    t.checkModule(mods[i], files[i+1])
+  for s in t.missing:
+    t.errors.add "Error: destroyer: cannot find the declaration of type `" &
+                 t.p.symName(s) & "`; pass the directory of its module with --path"
   for e in t.errors: echo e
   echo "profcheck: destroyer: ", files.len - 1, " modules, ", t.routines, " routines, ",
        t.destroys, " destroys checked, ", t.errors.len, " errors"
