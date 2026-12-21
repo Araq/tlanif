@@ -41,8 +41,16 @@
 ## parameter passed by address. Generic routines and templates are never
 ## compiled and are not looked at.
 ##
-## Not validated yet, and counted as skipped: routines using `delay`,
-## `delay0` or `suspend`, and passive iterators.
+## `delay P(args)` is the callee's coroutine set up with nobody to resume:
+## `P(args, fresh frame, (nil, nil))`. `delay()` is this coroutine resumed
+## after its next suspension point; the state it names is carried along the
+## path and must be where that suspension point continues. A `suspend` after
+## it parks (`ret (nil, this)`): the program goes on only through that
+## continuation, so the simulation goes on at its state. A bare `suspend`
+## hands the next state to the trampoline.
+##
+## Not validated yet, and counted as skipped: passive iterators and the
+## loops over them.
 
 import std / [tables, sets, strutils, assertions, os]
 import ir, typer, tvdup
@@ -63,14 +71,17 @@ type
   Pair = object      ## a program point of the input and one of the output
     a, b: Pc
     d: HashSet[SymId]
+    park: string     ## the state a pending `delay0` resumes at, or ""
+
 
   EvKind = enum
-    EvStmt, EvBranch, EvExit, EvSuspend, EvStuck
+    EvStmt, EvBranch, EvExit, EvSuspend, EvResume, EvStuck
 
   Ev = object
     kind: EvKind
     node: int        ## EvStmt: the statement, EvBranch: the condition,
-                     ## EvExit: the `ret` operand or -1, EvSuspend: the call
+                     ## EvExit: the `ret` operand or -1, EvSuspend: the call,
+                     ## EvResume: the `Continuation` handed to the trampoline
     pc: Pc           ## after the event
     alts: seq[Pc]    ## EvBranch: where each alternative starts
     labels: seq[Cursor]  ## EvBranch: the `of` ranges, nil for `else`
@@ -109,6 +120,7 @@ type
     resultSym: SymId
     resultIsTuple: bool             ## the result is `(tuple ErrorCode T)`
     d: HashSet[SymId]               ## output locals declared on this path
+    park: string                    ## see `Pair.park`
     helpers: Table[string, Cursor]  ## the coroutines' frame types and procs
     asName: int                     ## > 0: in a type that only names one
 
@@ -216,9 +228,9 @@ proc passiveCallOf(t: var TvCps; x: Cursor): Cursor =
     result = x
 
 proc usesSuspension(n: Cursor): bool =
-  ## `delay`, `delay0`, `suspend`, a passive iterator loop: not validated yet.
+  ## A passive iterator loop: not validated yet.
   if n.kind != TagLit: return false
-  if tag(n) in ["delay", "delay0", "suspend", "corofor", "yld"]: return true
+  if tag(n) in ["corofor", "yld"]: return true
   for x in kids(n):
     if usesSuspension(x): return true
   result = false
@@ -263,6 +275,8 @@ proc bindField(t: var TvCps; s, fs: SymId): bool =
 
 proc passiveProctype(t: var TvCps; a, b: Cursor): bool
 proc coroTemp(t: var TvCps; a, b: Cursor): bool
+proc delay0(t: var TvCps; b: Cursor): bool
+proc delay(t: var TvCps; a, b: Cursor): bool
 
 proc ex(t: var TvCps; a, b: Cursor): bool =
   ## Input expression `a` against output `b`.
@@ -292,6 +306,11 @@ proc ex(t: var TvCps; a, b: Cursor): bool =
     if b.kind != TagLit: return t.miss(a, b)
     if b.isTag("expr") and kids(b).len == 2 and not a.isTag("expr"):
       return t.coroTemp(a, b)
+    # (a bare `(delay)` names the magic in system's declarations)
+    if a.isTag("delay0") and not b.isTag("delay0"):
+      return t.delay0(b)
+    if a.isTag("delay") and kids(a).len > 0:
+      return t.delay(a, b)
     if (a.isTag("proctype") or a.isTag("itertype")) and kids(a).len >= 4 and
         hasPragma(kid(a, 3), "passive") and not (t.asName > 0 and eqTree(a, b)):
       return t.passiveProctype(a, b)
@@ -357,6 +376,56 @@ proc coroTemp(t: var TvCps; a, b: Cursor): bool =
       if kid(ad, 0).kind == Symbol and kid(ad, 0).symId == s and s notin t.locals:
         result = t.ex(a, kid(w, 4))
   if not result: discard t.miss(a, b)
+
+proc delay0(t: var TvCps; b: Cursor): bool =
+  ## `delay()`: this coroutine, resumed after its next suspension point,
+  ## `Continuation(fn: R`sK, env: this)`. Where `K` is right is seen at
+  ## that suspension point, see `simulate`.
+  let k = t.contState(b)
+  if k.len == 0: return t.miss(default(Cursor), b) or t.why("`delay()` does not resume this coroutine")
+  if t.park.len > 0 and t.park != k:
+    return t.why("two `delay()` resume at different states")
+  t.park = k
+  result = true
+
+proc delay(t: var TvCps; a, b: Cursor): bool =
+  ## `delay P(args)`: the callee's coroutine, set up but not run, with nobody
+  ## to resume when it ends: `P(args, frame, (nil, nil))` with a fresh frame,
+  ## or `P`init(args, (nil, nil))` for a method, or the proc value itself.
+  let ka = kids(a)
+  let kb = kids(b)
+  result = false
+  if not isCall(b) or kb.len < 2 or not t.nilCont(kb[^1]): return t.miss(a, b)
+  let p = ka[0]
+  var d = default(Cursor)
+  if p.kind == Symbol: d = t.routineDecl(p.symId)
+  if not d.cursorIsNil and isRoutineTag(tag(d)) and kids(d).len >= 9:
+    let r = asRoutine(d)
+    if not (r.retType.isDot or r.retType.isTag("void")) or hasPragma(r.pragmas, "raises"):
+      return t.why("`delay` of a routine with a result")
+    if d.isTag("method"):
+      if not (kb.len == ka.len + 1 and kb[0].kind == Symbol and
+              t.qual(kb[0].symId) == t.helperName(p.symId, "init")):
+        return t.miss(a, b)
+    else:
+      if not (kb.len == ka.len + 2 and kb[0].kind == Symbol and kb[0].symId == p.symId):
+        return t.miss(a, b)
+      let frame = t.helperName(p.symId, "coro")
+      let c = kb[^2]
+      var ok = c.isTag("cast") and kid(c, 0).isTag("ptr") and kid(kid(c, 0), 0).kind == Symbol and
+               t.qual(kid(kid(c, 0), 0).symId) == frame
+      if ok:
+        let al = kid(c, 1)
+        ok = isCall(al) and t.sysSym(kid(al, 0), "allocFrame") and kids(al).len == 2 and
+             kid(al, 1).isTag("sizeof") and kid(kid(al, 1), 0).kind == Symbol and
+             t.qual(kid(kid(al, 1), 0).symId) == frame
+      if not ok: return t.miss(c, c) or t.why("`delay` does not allocate the callee's frame")
+  else:
+    # a value of a passive proc type: the `init` wrapper allocates
+    if kb.len != ka.len + 1 or not t.ex(p, kb[0]): return t.miss(a, b)
+  for i in 1 ..< ka.len:
+    if not t.ex(ka[i], kb[i]): return false
+  result = true
 
 proc passiveProctype(t: var TvCps; a, b: Cursor): bool =
   ## `(proctype X (params P…) R (pragmas …passive…))` has the wrapper's
@@ -456,6 +525,10 @@ proc stepOutStmt(t: var TvCps; pc: var Pc; id: int; ev: var Ev): bool =
       # a transition to another state
       pc = t.startOf(t.states.getOrDefault(t.qual(kid(v, 0).symId)))
       ev.crossed = true
+      return true
+    if v.isTag("oconstr") and t.sysSym(kid(v, 0), "Continuation"):
+      # a `suspend`: back to the trampoline, to go on or to park
+      ev = Ev(kind: EvResume, node: t.kidIds[id][0], pc: pc, crossed: ev.crossed)
       return true
     ev = Ev(kind: EvStuck, why: "a state returns something other than a transition or the caller",
             node: id, crossed: ev.crossed)
@@ -638,18 +711,21 @@ proc suspension(t: var TvCps; a: Cursor; call: Cursor; nextIn: var Pc; nextOut: 
       return false
   let k = t.contState(kb[^1])
   if k.len == 0: return t.why("a passive call does not continue in a state of its coroutine")
+  if t.park.len > 0 and t.park != k:
+    return t.why("a `delay()` does not resume after the next suspension point")
   nextOut = t.startOf(t.states.getOrDefault(k))
   result = true
 
 proc simulate(t: var TvCps; startIn, startOut: Pc): bool =
-  var work: seq[Pair] = @[Pair(a: startIn, b: startOut, d: initHashSet[SymId]())]
+  var work: seq[Pair] = @[Pair(a: startIn, b: startOut, d: initHashSet[SymId](), park: "")]
   var seen = initHashSet[string]()
   while work.len > 0:
     let w = work.pop()
-    var k = key(w.a) & "|" & key(w.b) & "|"
+    var k = key(w.a) & "|" & key(w.b) & "|" & w.park & "|"
     for s in w.d: k.add $int(s) & ","
     if seen.containsOrIncl(k): continue
     t.d = w.d
+    t.park = w.park
     let ea = t.step(w.a, false)
     let eb = t.step(w.b, true)
     if eb.crossed: t.d = initHashSet[SymId]()
@@ -660,7 +736,7 @@ proc simulate(t: var TvCps; startIn, startOut: Pc): bool =
     if eb.kind == EvStuck:
       t.fail = (default(Cursor), t.nodes[max(eb.node, 0)])
       return t.why(eb.why)
-    if ea.kind in {EvStmt, EvBranch} and eb.kind in {EvStmt, EvBranch, EvSuspend} and
+    if ea.kind in {EvStmt, EvBranch} and eb.kind in {EvStmt, EvBranch, EvSuspend, EvResume} and
         not t.samePragmas(ea.pc, eb.pc):
       return false
     let an = if ea.node >= 0: t.nodes[ea.node] else: default(Cursor)
@@ -676,18 +752,36 @@ proc simulate(t: var TvCps; startIn, startOut: Pc): bool =
         var nextIn = ea.pc
         if not t.suspension(a, bn, nextIn, nextOut):
           return t.miss(a, bn)
-        work.add Pair(a: nextIn, b: nextOut, d: initHashSet[SymId]())
+        # a pending `delay()` stays pending: only `suspend` parks
+        work.add Pair(a: nextIn, b: nextOut, d: initHashSet[SymId](), park: t.park)
+      elif a.isTag("suspend"):
+        # parks after a `delay()`: whoever holds that continuation resumes
+        # at its state; else hands the next state to the trampoline
+        if eb.kind != EvResume: return t.miss(a, bn) or t.why("a `suspend` does not suspend")
+        var next = ""
+        if t.park.len > 0:
+          if not (kid(bn, 0).kind == Symbol and kids(bn).len == 3 and kid(kid(bn, 1), 1).isTag("nil") and
+                  t.contState(bn).len == 0):
+            return t.miss(a, bn) or t.why("a `suspend` after `delay()` does not park")
+          let env = kid(kid(bn, 2), 1)
+          if not (env.isTag("cast") and kid(env, 1).kind == Symbol and t.p.symName(kid(env, 1).symId) == "`this.0"):
+            return t.miss(a, bn) or t.why("a `suspend` after `delay()` does not park")
+          next = t.park
+        else:
+          next = t.contState(bn)
+          if next.len == 0: return t.miss(a, bn) or t.why("a `suspend` does not continue in a state of its coroutine")
+        work.add Pair(a: ea.pc, b: t.startOf(t.states.getOrDefault(next)), d: initHashSet[SymId](), park: "")
       elif eb.kind == EvStmt and t.stmt(a, bn):
-        work.add Pair(a: ea.pc, b: eb.pc, d: t.d)
+        work.add Pair(a: ea.pc, b: eb.pc, d: t.d, park: t.park)
       elif a.isDecl and kid(a, 4).isDot:
         # a declaration without a value emits nothing for a frame field
         t.fail = (default(Cursor), default(Cursor))
         t.failWhy = ""
-        work.add Pair(a: ea.pc, b: w.b, d: w.d)
+        work.add Pair(a: ea.pc, b: w.b, d: w.d, park: w.park)
       elif a.isTag("result") and kid(a, 4).isDot:
         t.fail = (default(Cursor), default(Cursor))
         t.failWhy = ""
-        work.add Pair(a: ea.pc, b: w.b, d: w.d)
+        work.add Pair(a: ea.pc, b: w.b, d: w.d, park: w.park)
       else:
         return t.miss(a, bn)
     of EvBranch:
@@ -699,7 +793,7 @@ proc simulate(t: var TvCps; startIn, startOut: Pc): bool =
         let lb = eb.labels[i]
         if la.cursorIsNil != lb.cursorIsNil or (not la.cursorIsNil and not eqTree(la, lb)):
           return t.miss(la, lb) or t.why("a `case` has other branches")
-        work.add Pair(a: ea.alts[i], b: eb.alts[i], d: t.d)
+        work.add Pair(a: ea.alts[i], b: eb.alts[i], d: t.d, park: t.park)
     of EvExit:
       # `ret result` and `ret .` hand the slot back as it is, `ret v`
       # writes `v` into it first
@@ -975,6 +1069,8 @@ proc normalStmt(t: var TvCps; x: Cursor; ys: seq[Cursor]; j: var int): bool =
     t.routine = t.p.baseName(r.name)
     t.resultSym = NoSym
     t.locals = initHashSet[SymId]()
+    t.states = initTable[string, int]()   # no `delay()` outside of coroutines
+    t.park = ""
     t.ty.register(x)
     t.ty.register(y)
     let ka = kids(x)

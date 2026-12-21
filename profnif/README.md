@@ -115,9 +115,10 @@ must copy every parameter into the frame and keep the result slot and the
 caller; the `init` wrapper must allocate the right frame. Outside of
 coroutines the output is the input with passive calls driven by `complete`,
 passive routines used as values replaced by their `init` wrappers, and
-passive and closure iterator types given the wrapper's signature. Routines
-using `delay`, `delay0` or `suspend`, and passive iterators, are counted as
-skipped.
+passive and closure iterator types given the wrapper's signature. `delay`
+must set up the callee's frame with nobody to resume; `delay()` must name
+the state after the next suspension point, where a following `suspend`
+parks. Passive iterators are counted as skipped.
 
 ## Specifications
 

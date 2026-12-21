@@ -534,8 +534,9 @@ Prerequisite 3 lands here, since the eraiser must rewrite contracts.
 *Duplifier done (erasure plus move and ownership checks, found nimony#3581).
 Eraiser done: erasure for the success tuple, and the `try` lowering checked
 against the checker's own model of the exception semantics. cps done for
-`.passive` procs by simulation of routine and state machine; `delay`,
-`delay0`, `suspend` and passive iterators remain (counted as skipped).*
+`.passive` procs by simulation of routine and state machine, including
+`delay`, `delay()` and `suspend`; passive iterators remain (counted as
+skipped).*
 
 **M4: the heap island.** Leng byte semantics, the symbolic heap, the `seq`
 representation predicate. `seqimpl`'s hooks and primitives proven against

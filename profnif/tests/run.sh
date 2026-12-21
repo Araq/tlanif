@@ -204,7 +204,7 @@ if NIMONY_PASS_DUMP="$cpdump" "$NIMONY" c --nimcache:"$WORK/nc-passive" examples
   cpmain="${b%.build.nif}.s.nif"
   cpsuffix=$(basename "${b%.build.nif}")
   if bin/profcheck --tv "$cpmain" "$cpdump"/*.destroyer.nif > "$WORK/cp.log" 2>&1 &&
-      grep -q "^profcheck: cps: .* 3 coroutines" "$WORK/cp.log"; then
+      grep -q "^profcheck: cps: .* 4 coroutines" "$WORK/cp.log"; then
     echo "ok   cps validated: $(grep "^profcheck: cps: " "$WORK/cp.log" | sed "s/^profcheck: cps: //")"
   else
     fail "cps validation of examples/tv/passive.nim:"
@@ -237,6 +237,9 @@ if NIMONY_PASS_DUMP="$cpdump" "$NIMONY" c --nimcache:"$WORK/nc-passive" examples
   cpmutant noexit 's/\(call\S* deallocFrame\.0\.sysvq0asl\s*\(cast\s*\(ptr CoroutineBase\.0\.sysvq0asl\)`this\.0\)\)(\s*\(ret\S* `tmpCaller\.2\))/$1/' 'does not do what the input does'
   cpmutant nodrive 's/\(call\S* complete\.0\.sysvq0asl `contVar\.0\)//' 'is not run to completion'
   cpmutant frame 's/\(sizeof(\S*) main`coro\.0\.\)/(sizeof$1 io`coro.0.)/' 'does not allocate the frame'
+  cpmutant delaystate 's/\)waiter`s1\.0\.\)\)/)waiter`s2.0.))/' 'does not do what the input does'
+  cpmutant suspendstate 's/\)waiter`s2\.0\.\)\)/)waiter`s1.0.))/' 'does not do what the input does'
+  cpmutant nopark 's/(\(kv fn\.0\S*\s*\(nil\S*\)\)\s*\(kv env\.0\S*\s*)\(cast\S*\s*\(ptr\S* CoroutineBase\.0\.sysvq0asl\)`this\.0\)/$1(nil)/' 'does not park'
   cpmutant total 's/(\(deref `this\.0\)total`f\.3\.\))0\)/${1}1)/' 'does not do what the input does'
 else
   fail "examples/tv/passive.nim does not compile"

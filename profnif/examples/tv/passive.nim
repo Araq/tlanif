@@ -25,3 +25,24 @@ proc main(n: int) {.passive.} =
   echo total
 
 main(5)
+
+# `delay()` and `suspend()`: one coroutine parks, the program resumes it;
+# a bare `suspend()` only hands the next state to the trampoline.
+var parked: Continuation
+
+proc waiter(x: int) {.passive.} =
+  let c = delay()
+  parked = c
+  suspend()
+  echo "resumed ", x
+  suspend()
+  echo "and on"
+
+proc drive(c: Continuation) =
+  var c = c
+  while not stopping(c): c = advance(c)
+
+drive(delay waiter(3))
+drive(parked)
+
+{.feature: "assumeSync".}  # a test program: the global is shared freely
