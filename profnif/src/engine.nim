@@ -250,17 +250,19 @@ proc farkasJust(br: Branch; s: var Store; extra: seq[Term]; extraNames: seq[stri
   for id in order:
     let k = perFact.getOrDefault(id)
     if k == 0: continue
-    if derive and id == -1:
-      scale = k
-      continue
     let f = if id >= 0: br.facts[id] else: extra[-1 - id]
-    let nm = if id >= 0: br.names[id] else: extraNames[-1 - id]
-    coefTerms.add (k, f, nm)
+    # the atoms of every row are identified with their classes, the
+    # derived target's too
     var l = Lin()
     var signed = false
     discard linOfLiteral(s, f, l, signed)
     for (_, t) in l.items:
       for x in br.cc.explain(s, t, br.cc.find(t)): usingIds.incl x
+    if derive and id == -1:
+      scale = k
+      continue
+    let nm = if id >= 0: br.names[id] else: extraNames[-1 - id]
+    coefTerms.add (k, f, nm)
   # check the combination the way the kernel will
   var usingFacts: seq[Term] = @[]
   let usingNames = br.factNames(usingIds)
@@ -730,6 +732,12 @@ proc refute(e: var Engine; br: var Branch; s: var Store): bool
 proc closeDiseq(e: var Engine; br: var Branch; s: var Store; a, b: Term;
                 dname: string): bool =
   ## Closes a branch that entails `a <= b` and `b <= a` but has `a != b`.
+  # the literals that make it so may still be waiting to be normalized
+  while br.queue.len > 0 and not br.closed:
+    let id = br.queue[0]
+    br.queue.delete 0
+    e.normalize(br, s, id)
+  if br.closed: return true
   let n1 = e.deriveLe(br, s, s.mkLe(a, b))
   let n2 = e.deriveLe(br, s, s.mkLe(b, a))
   if n1.len == 0 or n2.len == 0: return false
@@ -751,7 +759,18 @@ proc diseqSplit(e: var Engine; br: var Branch; s: var Store): bool =
     let l1 = s.mkLt(a, b)
     let l2 = s.mkLt(b, a)
     if s.op(l1) != TLe or s.op(l2) != TLe: continue
-    if br.litTruth(s, l1) != 0 or br.litTruth(s, l2) != 0: continue
+    let t1 = br.litTruth(s, l1)
+    let t2 = br.litTruth(s, l2)
+    if t1 == 1 or t2 == 1: continue   # satisfied
+    if t1 == -1 and t2 == -1:
+      # `a <= b` and `b <= a` are known already
+      var c = br
+      c.steps = @[]
+      if e.closeDiseq(c, s, a, b, br.names[i]):
+        for st in c.steps: br.steps.add st
+        br.closed = true
+        return true
+      continue
     if e.splits >= e.maxSplits:
       e.gaveUp = "too many case splits"
       return false
@@ -1014,6 +1033,11 @@ proc proveVc*(e: var Engine; s: var Store; v: Vc; proof: var string): bool =
   br.cc.init(s)
   for i, h in v.hyps: discard br.addFact(s, h, "h." & $i)
   discard br.addFact(s, s.mkNot(v.goal), "ng.0")
+  # ground axioms are facts from the start (`len_nil`)
+  var ground: seq[(string, Term)] = @[]
+  for a in e.th.axioms:
+    if s.op(a.f) != TForall: ground.add (a.name, a.f)
+  for (name, f) in ground: discard e.emit(br, s, f, "(prop " & name & ")", @[name])
   result = e.refute(br, s)
   if result:
     var ext = initHashSet[string]()

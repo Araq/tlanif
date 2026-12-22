@@ -607,6 +607,21 @@ are proven and checked, about 10K obligations in 2 seconds.
   also gained fallback certificates for when the simplex's combination does
   not fit int64.
 
+Slice 3 has started: loops that fill memory, with `@` as the first instance.
+- **Invariants are chosen, then checked.** Leng carries no invariants, so
+  lengvc picks one from the loop's shape. A counter steps by one and the body
+  writes `D[i] = V` into the free memory after `D`'s elements. The pure part
+  of the invariant is `slen ys = i`, `i <= E` for a guard `i < E`, and every
+  element `j` is `V` with `i` replaced by `j`. The memory the body does not
+  fill stays exactly as it was. The invariant is checked on entry and after
+  one run of the body, so a wrong choice cannot be unsound.
+- **Extensionality** applies to goals only. A `seq` equality in a positive
+  position may also be shown element by element. As an axiom it would fire
+  on every pair of sequences and drown the search.
+- **Most hooks have no instance of their own.** nimony inlines `=dup`,
+  `=copy`, `setLen`, `shrink`, `newSeq` and `newSeqOf` into their callers,
+  so these can only be checked inside the routines that use them.
+
 **M5: bits.** SAT + bit-blasting with DRAT certificates. `cast`, shifts,
 masks, fixed-width overflow behaviour.
 

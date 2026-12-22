@@ -64,11 +64,21 @@
 ## constant are floor division, with an obligation that the operand is not
 ## negative.
 ##
-## **Loops.** Without invariants (slice 3), a loop is accepted in the form
-## lengcgen gives `while`, `ite C (loop (BODY (continue C)))`, when its body
-## writes no memory, calls nothing and does not leave: the locals it assigns
-## become arbitrary, its body is checked once under `C`, and the program goes
-## on under `not C`.
+## **Loops** have the form lengcgen gives `while`,
+## `ite C (loop (BODY (continue C)))`. A body may compute locals and fill one
+## array, `D[i] = V` with `i` counting up by one, into the free memory after
+## its elements; it calls nothing and does not leave. The invariant is chosen
+## (see `loop`) and then checked like any other obligation, on entry and at
+## `continue` after a run of the body from an arbitrary state that satisfies
+## it: a wrong choice can only make proofs fail. Memory the body does not fill
+## must be exactly as it was.
+##
+## **Arrays** held in locals (`@`'s parameter) are sequences of known length;
+## an index out of range is an obligation.
+##
+## **Goals.** A universal quantifier in a positive position of a goal becomes
+## a fresh variable. Sequences are extensional: an equality of sequences
+## there may also be shown element by element, at an arbitrary index.
 
 import std / [tables, sets, syncio, strutils, assertions, compilation, os]
 import terms, ir, logicio, vcgen
@@ -87,6 +97,8 @@ type
     fields: seq[(string, int, Cursor)]  ## object: field name, offset, type
     isBool: bool
     bits: int         ## integers: width, for range obligations; 0 otherwise
+    isArr: bool       ## an array of `count` 64-bit integers, held as a sequence
+    count: int
 
   ChunkKind = enum
     ckCell, ckArr, ckRaw, ckAlloc
@@ -112,6 +124,17 @@ type
     defined: HashSet[SymId]
     types: Table[SymId, Cursor]
 
+  LoopInv = object
+    ## What a loop body must re-establish at `continue`.
+    active: bool
+    hasCounter: bool
+    counter: SymId
+    iVar, ysVar: string             ## the head's counter and elements
+    conj: seq[Term]                 ## the invariant, over `iVar` and `ysVar`
+    target: bool                    ## the loop fills an array at `d`
+    d, i0, r0: Term
+    frame: seq[Chunk]               ## the memory it does not touch
+
   Path = object
     env: Table[SymId, Value]
     defined: HashSet[SymId]
@@ -121,10 +144,11 @@ type
     frames: seq[Frame]
     ovf: Term                       ## the overflow flag, NoTerm before `keepovf`
     loopBody: bool                  ## checking a loop body: it ends at `continue`
+    inv: LoopInv
     done: bool
 
   ParamKind = enum
-    pkInt, pkSeqVal, pkSeqRef, pkSeqOwn, pkOther
+    pkInt, pkSeqVal, pkSeqRef, pkSeqOwn, pkArr, pkOther
 
   Contract = object
     name: string
@@ -150,6 +174,7 @@ type
     where: string
     seqParams: seq[SeqParam]
     resultSort: Sort
+    seqResult: bool                ## the routine returns a `seq`
     checked*: seq[string]          ## the routines with a contract
     cur: Contract
     names: Table[string, int]
@@ -157,6 +182,7 @@ type
     vars: seq[(string, Sort)]      ## the variables of the routine so far
     resultUsed: bool
     huge: Table[int64, Term]       ## literals beyond `Big`, as variables
+    globals: Table[string, Term]   ## the addresses of globals
     sysSuffix: string              ## `std/system`'s module suffix
 
 proc failL(msg: string; n: Cursor) {.noreturn.} =
@@ -184,25 +210,36 @@ proc moduleOfName(name: string): string =
   let i = name.rfind('.')
   result = if i >= 0: name.substr(i + 1) else: ""
 
-proc findProc(l: var Lg; s: SymId): Cursor =
-  let name = l.g.p.symName(s)
+proc loadModuleOf(l: var Lg; name: string) =
+  ## Index the Leng of the module that defines `name`, next to the main one.
   let m = moduleOfName(name)
-  if not l.procs.hasKey(name) and m.len > 0 and not l.loaded.containsOrIncl(m):
+  if m.len > 0 and not l.loaded.containsOrIncl(m):
     let f = l.dir / (m & ".c.nif")
     if fileExists(f): l.index(l.g.p.loadFile(f), m)
+
+proc findProc(l: var Lg; s: SymId): Cursor =
+  let name = l.g.p.symName(s)
+  if not l.procs.hasKey(name): l.loadModuleOf(name)
   result = l.procs.getOrDefault(name)
 
 # ---------------------------------------------------------------- types
 
-proc typeDecl(l: Lg; s: SymId; n: Cursor): Cursor =
+proc typeDecl(l: var Lg; s: SymId; n: Cursor): Cursor =
+  if not l.types.hasKey(l.g.p.symName(s)): l.loadModuleOf(l.g.p.symName(s))
   result = l.types.getOrDefault(l.g.p.symName(s))
   if result.cursorIsNil: failL "unknown type " & l.g.p.symName(s), n
 
-proc layout(l: Lg; t: Cursor): LType =
+proc layout(l: var Lg; t: Cursor): LType =
   case t.kind
   of Symbol:
     let d = l.typeDecl(t.symId, t)
     let body = kids(d)[^1]
+    if body.isTag("array"):
+      let et = kid(body, 0)
+      if not (et.isTag("i") and kid(et, 0).intVal == 64 and kid(body, 1).kind == IntLit):
+        failL "only arrays of `int` are supported", d
+      let k = int(kid(body, 1).intVal)
+      return LType(size: 8 * k, isArr: true, count: k)
     if not body.isTag("object"): failL "unsupported type", d
     result = LType(isObj: true)
     var off = 0
@@ -234,10 +271,19 @@ proc fieldOf(l: Lg; lt: LType; f: SymId; n: Cursor): (int, Cursor) =
     if fn == name: return (off, ft)
   failL "unknown field " & name, n
 
-proc isSeqType(l: Lg; t: Cursor): bool =
+proc arrayElem(l: var Lg; t: Cursor): Cursor =
+  ## The element type of array type `t`.
+  result = default(Cursor)
+  if t.kind == Symbol:
+    if not l.types.hasKey(l.g.p.symName(t.symId)): l.loadModuleOf(l.g.p.symName(t.symId))
+    let d = l.types.getOrDefault(l.g.p.symName(t.symId))
+    if not d.cursorIsNil and kids(d)[^1].isTag("array"): result = kid(kids(d)[^1], 0)
+
+proc isSeqType(l: var Lg; t: Cursor): bool =
   ## `(object (fld len (i 64)) (fld data (aptr (i 64))))`, `seq[int]`'s layout
   result = false
   if t.kind == Symbol:
+    if not l.types.hasKey(l.g.p.symName(t.symId)): l.loadModuleOf(l.g.p.symName(t.symId))
     let d = l.types.getOrDefault(l.g.p.symName(t.symId))
     if d.cursorIsNil: return
     let body = kids(d)[^1]
@@ -270,14 +316,49 @@ proc fresh(l: var Lg; base: string; sort: Sort): Term =
   l.vars.add (name, sort)
   result = l.g.s.mkVar(name, sort)
 
+proc skolemGoal(l: var Lg; t: Term): Term =
+  ## A goal with its universal quantifiers in positive positions replaced by
+  ## fresh variables: it holds for arbitrary values if it holds for all.
+  ## Sequences are extensional: an equality of sequences in a positive
+  ## position may also be shown element by element, at an arbitrary index.
+  let s = addr l.g.s
+  let op = s[].op(t)
+  var args: seq[Term] = @[]
+  for a in s[][t].args: args.add a
+  case op
+  of TForall:
+    var binders: seq[(string, Sort)] = @[]
+    for b in s[][t].binders: binders.add b
+    var m = initTable[string, Term]()
+    for (b, so) in binders: m[b] = l.fresh(b, so)
+    result = l.skolemGoal(s[].subst(args[0], m))
+  of TAnd, TOr:
+    var xs: seq[Term] = @[]
+    for a in args: xs.add l.skolemGoal(a)
+    result = if op == TAnd: s[].mkAnd(xs) else: s[].mkOr(xs)
+  of TImplies:
+    result = s[].mkImplies(args[0], l.skolemGoal(args[1]))
+  of TEq:
+    if s[].sort(args[0]) == SSeq:
+      let k = l.fresh("k", SInt)
+      let la = s[].mkApp("slen", @[args[0]], SInt)
+      result = s[].mkOr(t, s[].mkAnd(s[].mkEq(la, s[].mkApp("slen", @[args[1]], SInt)),
+        s[].mkImplies(s[].mkAnd(s[].mkLe(s[].mkInt(0), k), s[].mkLt(k, la)),
+          s[].mkEq(s[].mkApp("sat", @[args[0], k], SInt), s[].mkApp("sat", @[args[1], k], SInt)))))
+    else:
+      result = t
+  else:
+    result = t
+
 proc vc(l: var Lg; p: var Path; goal: Term; kind, desc: string; n: Cursor) =
   ## An obligation; the path goes on assuming it (if it does not hold, the
   ## program is rejected anyway). `true` needs no proof, a path that cannot
   ## happen none at all.
   if p.done or l.g.s.op(goal) == TTrue: return
   let w = infoStr(n)
+  let g = l.skolemGoal(goal)
   l.g.vcs.add Vc(name: "vc." & $l.g.vcs.len, kind: kind, where: (if w.len > 0: w else: l.where),
-                 desc: desc, routine: l.routine, vars: l.vars, hyps: p.hyps, goal: goal)
+                 desc: desc, routine: l.routine, vars: l.vars, hyps: p.hyps, goal: g)
   if l.g.s.op(goal) != TFalse: p.hyps.add goal
 
 proc stop(l: var Lg; p: var Path; desc: string; n: Cursor) =
@@ -424,7 +505,7 @@ proc chain(l: var Lg; p: Path; b: Term; elems: var Term; count, stop: var Term):
 
 # ---------------------------------------------------------------- expressions
 
-proc typeOf(l: Lg; p: Path; n: Cursor): Cursor =
+proc typeOf(l: var Lg; p: Path; n: Cursor): Cursor =
   case n.kind
   of Symbol, SymbolDef:
     result = p.types.getOrDefault(n.symId)
@@ -443,7 +524,10 @@ proc typeOf(l: Lg; p: Path; n: Cursor): Cursor =
     of "pat":
       let pt = l.typeOf(p, kid(n, 0))
       result = kid(pt, 0)
-    of "cast", "conv", "add", "sub", "mul", "div", "mod", "shr", "neg", "nil", "oconstr":
+    of "at":
+      result = l.arrayElem(l.typeOf(p, kid(n, 0)))
+      if result.cursorIsNil: failL "indexing a non-array", n
+    of "cast", "conv", "add", "sub", "mul", "div", "mod", "shr", "neg", "nil", "oconstr", "aconstr":
       result = kid(n, 0)
     of "par": result = l.typeOf(p, kid(n, 0))
     else: failL "cannot type " & tag(n), n
@@ -454,7 +538,17 @@ proc ev(l: var Lg; p: var Path; n: Cursor): Term
 proc evObj(l: var Lg; p: var Path; n: Cursor): Value
 
 proc addrOf(l: var Lg; p: var Path; n: Cursor): Term =
-  ## The address of lvalue `n` in memory.
+  ## The address of lvalue `n` in memory. A global's is some address other
+  ## than nil: the routine does not own its memory, so all it can do with it
+  ## is pass it on.
+  if n.kind == Symbol and not p.types.hasKey(n.symId):
+    let name = l.g.p.symName(n.symId)
+    result = l.globals.getOrDefault(name, NoTerm)
+    if result == NoTerm:
+      result = l.fresh("global", SInt)
+      l.globals[name] = result
+    l.assume(p, l.g.s.mkLt(l.g.s.mkInt(0), result))
+    return
   case tag(n)
   of "deref": result = l.ev(p, kid(n, 0))
   of "dot":
@@ -593,6 +687,20 @@ proc ev(l: var Lg; p: var Path; n: Cursor): Term =
       result = if tag(n) == "and": s[].mkAnd(a, b) else: s[].mkOr(a, b)
     of "addr", "haddr":
       result = l.addrOf(p, kid(n, 0))
+    of "at":
+      # an array held in a local is a sequence of known length
+      let a = kid(n, 0)
+      let lt = l.layout(l.typeOf(p, a))
+      if a.kind != Symbol: failL "only indexing an array local is supported", n
+      let av = l.local(p, a.symId, a).t
+      let j = l.ev(p, kid(n, 1))
+      l.vc(p, s[].mkAnd(s[].mkLe(s[].mkInt(0), j), s[].mkLt(j, s[].mkInt(lt.count))), "memory",
+           "the index is within the array", n)
+      result = s[].mkApp("sat", @[av, j], SInt)
+    of "aconstr":
+      result = s[].mkApp("snil.0", @[], SSeq)
+      for i in 1 ..< kids(n).len:
+        result = s[].mkApp("sadd.0", @[result, l.ev(p, kids(n)[i])], SSeq)
     of "deref", "dot", "pat":
       if l.inMemory(p, n):
         result = l.load(p, l.addrOf(p, n), l.layout(l.typeOf(p, n)), n)
@@ -631,7 +739,7 @@ proc evObj(l: var Lg; p: var Path; n: Cursor): Value =
 
 # ---------------------------------------------------------------- statements
 
-proc isObjType(l: Lg; t: Cursor): bool = t.kind == Symbol and l.layout(t).isObj
+proc isObjType(l: var Lg; t: Cursor): bool = t.kind == Symbol and l.layout(t).isObj
 
 proc setLocal(p: var Path; s: SymId; v: Value) =
   p.env[s] = v
@@ -854,24 +962,50 @@ proc keepovf(l: var Lg; p: var Path; n: Cursor) =
     p.ovf = s[].mkFalse()
     l.assignValue(p, kid(n, 1), Value(t: r))
 
-proc assigned(l: Lg; n: Cursor; acc: var seq[SymId]): bool =
-  ## The locals a loop body assigns; false when it does more than that:
-  ## writes memory, calls, leaves.
+proc loopShape(l: Lg; n: Cursor; acc: var seq[SymId]; writes: var seq[Cursor]): bool =
+  ## The locals a loop body assigns and its writes to memory; false when it
+  ## does more than that: calls or leaves.
   result = true
   case tag(n)
   of "stmts", "scope":
     for x in kids(n):
-      if not l.assigned(x, acc): return false
+      if not l.loopShape(x, acc, writes): return false
   of "ite":
-    if not l.assigned(kid(n, 1), acc): return false
-    if not kid(n, 2).isDot and not l.assigned(kid(n, 2), acc): return false
+    if not l.loopShape(kid(n, 1), acc, writes): return false
+    if not kid(n, 2).isDot and not l.loopShape(kid(n, 2), acc, writes): return false
   of "asgn":
-    if kid(n, 0).kind != Symbol or kid(n, 1).isTag("call"): return false
-    acc.add kid(n, 0).symId
+    if kid(n, 1).isTag("call"): return false
+    if kid(n, 0).kind == Symbol: acc.add kid(n, 0).symId
+    elif l.inMemory(Path(), kid(n, 0)): writes.add n
+    else: return false
   of "var":
     if kids(n).len > 3 and kid(n, 3).isTag("call"): return false
   of "continue", "lab", "discard": discard
   else: result = false
+
+proc mentions(n: Cursor; xs: seq[SymId]): bool =
+  ## Does `n` use one of the locals `xs`?
+  result = false
+  case n.kind
+  of Symbol: result = n.symId in xs
+  of TagLit:
+    for k in kids(n):
+      if mentions(k, xs): return true
+  else: discard
+
+proc countsByOne(n: Cursor; x: SymId): bool =
+  ## Is every assignment to `x` in `n` an `x = x + 1`?
+  result = true
+  case tag(n)
+  of "stmts", "scope", "ite":
+    for k in kids(n):
+      if k.kind == TagLit and not countsByOne(k, x): return false
+  of "asgn":
+    if kid(n, 0).kind == Symbol and kid(n, 0).symId == x:
+      let r = kid(n, 1)
+      result = r.isTag("add") and kid(r, 1).kind == Symbol and kid(r, 1).symId == x and
+               kid(r, 2).kind == IntLit and kid(r, 2).intVal == 1
+  else: discard
 
 proc steps(l: Lg; n: Cursor; x: SymId; dir: var int) =
   ## The direction every assignment to `x` in `n` moves it: 1 for
@@ -894,32 +1028,198 @@ proc steps(l: Lg; n: Cursor; x: SymId; dir: var int) =
       elif dir != d: dir = 0
   else: discard
 
+proc sameChunk(a, b: Chunk): bool =
+  a.kind == b.kind and a.base == b.base and a.size == b.size and a.val == b.val and a.len == b.len
+
 proc loop(l: var Lg; p: var Path; c: Cursor; body: Cursor; n: Cursor) =
-  ## `ite C (loop (BODY (continue C)))` on the path where `C` held.
+  ## `ite C (loop (BODY (continue C)))` on the path where `C` held. The body
+  ## computes locals and fills at most one array, `D[i] = V` with `i` counting
+  ## up by one, into the raw memory after `D`'s initialized elements. The
+  ## invariant is chosen, then checked like any other obligation: on entry,
+  ## and at `continue` after one run of the body from an arbitrary state that
+  ## satisfies it. A wrong choice can only make proofs fail.
+  ##
+  ## - the locals the body assigns are arbitrary; a counter keeps its
+  ##   direction;
+  ## - the array is `arr(d, 8, i, ys)` then `raw(d + 8i, r0 - 8(i - i0))`;
+  ##   `slen(ys) = i`, its first `i0` elements are those on entry, and
+  ##   element `j` from `i0` on is `V` with `i` replaced by `j` (when `V` is
+  ##   computed from what the loop does not change);
+  ## - `i <= E` when `C` is `i < E`;
+  ## - all other memory is unchanged.
   let s = addr l.g.s
   var acc: seq[SymId] = @[]
-  if not l.assigned(body, acc):
-    l.stop(p, "a loop without an invariant only computes locals", n)
+  var writes: seq[Cursor] = @[]
+  if not l.loopShape(body, acc, writes):
+    l.stop(p, "a loop body only computes locals and fills an array", n)
     return
+  var inv = LoopInv(active: true, d: NoTerm, i0: NoTerm, r0: NoTerm)
+  var V = default(Cursor)
+  var elems0 = NoTerm
+  var pre: seq[int] = @[]
+  var ri = -1
+  if writes.len > 0:
+    let lhs = kid(writes[0], 0)
+    if writes.len > 1 or not lhs.isTag("pat") or kid(lhs, 1).kind != Symbol or
+        kid(lhs, 1).symId notin acc or not countsByOne(body, kid(lhs, 1).symId) or
+        mentions(kid(lhs, 0), acc) or
+        l.layout(kid(l.typeOf(p, kid(lhs, 0)), 0)).size != 8:
+      l.stop(p, "a loop writes memory only as `a[i] = v`, `i` counting up by one", n)
+      return
+    inv.target = true
+    inv.hasCounter = true
+    inv.counter = kid(lhs, 1).symId
+    V = kid(writes[0], 1)
+    inv.d = l.ev(p, kid(lhs, 0))
+    inv.i0 = l.local(p, inv.counter, lhs).t
+    if p.done: return
+    var count = NoTerm
+    var stop = NoTerm
+    pre = l.chain(p, inv.d, elems0, count, stop)
+    for i, ch in p.heap:
+      if ch.kind == ckRaw and ch.base == stop: ri = i
+    if ri < 0:
+      l.stop(p, "a loop fills the free memory after an array's elements", n)
+      return
+    l.vc(p, s[].mkEq(count, inv.i0), "loop", "the loop starts after the array's elements", n)
+    inv.r0 = p.heap[ri].len
+  elif c.isTag("lt") and kid(c, 0).kind == Symbol and kid(c, 0).symId in acc and
+      countsByOne(body, kid(c, 0).symId):
+    inv.hasCounter = true
+    inv.counter = kid(c, 0).symId
+    inv.i0 = l.local(p, inv.counter, c).t
+    if p.done: return
+  var bound = NoTerm
+  if inv.hasCounter and c.isTag("lt") and kid(c, 0).kind == Symbol and
+      kid(c, 0).symId == inv.counter and not mentions(kid(c, 1), acc):
+    bound = l.ev(p, kid(c, 1))
+  # the head: arbitrary values for what the body assigns
+  let entry = p
+  var havoc = initTable[SymId, Term]()
   for x in acc:
-    if x in p.defined:
-      let t = p.types.getOrDefault(x)
-      let lt = l.layout(t)
+    if x in p.defined and not havoc.hasKey(x):
+      let lt = l.layout(p.types.getOrDefault(x))
       let old = p.env.getOrDefault(x).t
       let v = l.fresh(l.g.p.baseName(x), if lt.isBool: SBool else: SInt)
+      havoc[x] = v
       if lt.bits > 0 and lt.bits < 64: l.assume(p, l.rangeGoal(v, lt))
       # a counter keeps its direction: an invariant without a fixpoint
       var dir = 2
       l.steps(body, x, dir)
-      if old != NoTerm and dir == 1: l.assume(p, l.g.s.mkLe(old, v))
-      elif old != NoTerm and dir == -1: l.assume(p, l.g.s.mkLe(v, old))
+      if old != NoTerm and dir == 1: l.assume(p, s[].mkLe(old, v))
+      elif old != NoTerm and dir == -1: l.assume(p, s[].mkLe(v, old))
       p.setLocal(x, Value(t: v))
+  let i = if inv.hasCounter: havoc.getOrDefault(inv.counter, NoTerm) else: NoTerm
+  if i == NoTerm and (inv.target or bound != NoTerm):
+    l.stop(p, "a loop's counter is a local defined before it", n)
+    return
+  if i != NoTerm: inv.iVar = s[][i].name
+  if bound != NoTerm: inv.conj.add s[].mkLe(i, bound)
+  var subEntry = initTable[string, Term]()
+  if i != NoTerm: subEntry[inv.iVar] = inv.i0
+  if inv.target:
+    let ys = l.fresh("ys", SSeq)
+    inv.ysVar = s[][ys].name
+    subEntry[inv.ysVar] = elems0
+    let eight = s[].mkInt(8)
+    let rawLen = s[].mkSub(inv.r0, s[].mkMul(eight, s[].mkSub(i, inv.i0)))
+    inv.conj.add s[].mkEq(s[].mkApp("slen", @[ys], SInt), i)
+    inv.conj.add s[].mkLe(s[].mkInt(0), rawLen)
+    let j = s[].mkBound("j.0", SInt)
+    let trig = @[@[s[].mkApp("sat", @[ys, j], SInt)]]
+    if not (s[].op(inv.i0) == TInt and s[][inv.i0].val == 0):
+      inv.conj.add s[].mkQuant(TForall, @[("j.0", SInt)], trig, s[].mkImplies(
+        s[].mkAnd(s[].mkLe(s[].mkInt(0), j), s[].mkLt(j, inv.i0)),
+        s[].mkEq(s[].mkApp("sat", @[ys, j], SInt), s[].mkApp("sat", @[elems0, j], SInt))))
+    var rest: seq[Chunk] = @[]
+    for k, ch in p.heap:
+      if k != ri and k notin pre: rest.add ch
+    inv.frame = rest
+    p.heap = rest
+    p.heap.add Chunk(kind: ckArr, base: inv.d, size: 8, val: ys, len: i)
+    p.heap.add Chunk(kind: ckRaw, base: s[].mkAdd(inv.d, s[].mkMul(eight, i)), len: rawLen)
+    # the value written, from one run of `V` at the head; only kept when it
+    # is computed from what the loop does not change
+    let nv = l.g.vcs.len
+    let nvars = l.vars.len
+    let names = l.names
+    var q = p
+    l.assume(q, l.ev(q, c))
+    let v = l.ev(q, V)
+    var known = initHashSet[string]()
+    for k in 0 ..< nvars: known.incl l.vars[k][0]
+    for h in havoc.values: known.excl s[][h].name
+    known.excl inv.ysVar
+    known.incl inv.iVar
+    var fv = initTable[string, Sort]()
+    if not q.done: s[].freeVars(v, fv)
+    var ok = not q.done
+    for name in fv.keys:
+      if name notin known: ok = false
+    l.g.vcs.setLen nv
+    l.vars.setLen nvars
+    l.names = names
+    if ok:
+      var toJ = initTable[string, Term]()
+      toJ[inv.iVar] = j
+      let vj = s[].substVars(v, toJ)
+      inv.conj.add s[].mkQuant(TForall, @[("j.0", SInt)], trig, s[].mkImplies(
+        s[].mkAnd(s[].mkLe(inv.i0, j), s[].mkLt(j, i)),
+        s[].mkEq(s[].mkApp("sat", @[ys, j], SInt), vj)))
+  else:
+    inv.frame = p.heap
+  # on entry
+  var e = entry
+  for t in inv.conj:
+    l.vc(e, s[].substVars(t, subEntry), "loop", "the loop invariant holds on entry", n)
+  for t in inv.conj: l.assume(p, t)
   var b = p
   l.assume(b, l.ev(b, c))
   b.loopBody = true
+  b.inv = inv
   b.frames = @[Frame(list: body, idx: 0)]
   l.run(b)
   l.assume(p, s[].mkNot(l.ev(p, c)))
+
+proc closeLoop(l: var Lg; p: var Path; n: Cursor) =
+  ## `continue`: the body re-establishes the loop's invariant.
+  let s = addr l.g.s
+  let inv = p.inv
+  var sub = initTable[string, Term]()
+  if inv.iVar.len > 0: sub[inv.iVar] = l.local(p, inv.counter, n).t
+  var rest = p.heap
+  if inv.target:
+    let i = sub.getOrDefault(inv.iVar)
+    var elems = NoTerm
+    var count = NoTerm
+    var stop = NoTerm
+    let pre = l.chain(p, inv.d, elems, count, stop)
+    var ri = -1
+    for k, ch in p.heap:
+      if ch.kind == ckRaw and ch.base == stop: ri = k
+    if ri < 0:
+      l.stop(p, "a loop keeps the free memory after the array it fills", n)
+      return
+    l.vc(p, s[].mkAnd(s[].mkEq(count, i),
+           s[].mkEq(p.heap[ri].len, s[].mkSub(inv.r0, s[].mkMul(s[].mkInt(8), s[].mkSub(i, inv.i0))))),
+         "loop", "the loop fills its array element by element", n)
+    sub[inv.ysVar] = elems
+    rest = @[]
+    for k, ch in p.heap:
+      if k != ri and k notin pre: rest.add ch
+  var same = rest.len == inv.frame.len
+  if same:
+    for ch in rest:
+      var found = false
+      for f in inv.frame:
+        if sameChunk(ch, f): found = true
+      if not found: same = false
+  if not same:
+    l.stop(p, "a loop changes no memory but the array it fills", n)
+    return
+  for t in inv.conj:
+    l.vc(p, s[].substVars(t, sub), "loop", "the loop invariant is preserved", n)
+
 proc exec(l: var Lg; p: var Path; n: Cursor) =
   ## One statement; forks run through `run`.
   case tag(n)
@@ -951,6 +1251,7 @@ proc exec(l: var Lg; p: var Path; n: Cursor) =
     if not p.unwindTo(kid(n, 0).symId): failL "jump to a label not in scope", n
   of "continue":
     if not p.loopBody: failL "`continue` outside of a loop", n
+    l.closeLoop(p, n)
     p.done = true
   of "ite":
     let c = l.ev(p, kid(n, 0))
@@ -1011,6 +1312,8 @@ proc specScope(l: Lg): Scope =
   result = Scope()
   for i, k in l.cur.kinds:
     result.bound["p" & $i & ".0"] = SInt
+    if k == pkArr:
+      result.bound["xs" & $i & ".0"] = SSeq
     if k in {pkSeqVal, pkSeqRef, pkSeqOwn}:
       result.bound["xs" & $i & ".0"] = SSeq
       result.bound["ys" & $i & ".0"] = SSeq
@@ -1101,18 +1404,23 @@ proc exitPath(l: var Lg; p: var Path; res: Value; n: Cursor) =
         if not (ch.kind == ckCell and (ch.base == sp.p or ch.base == s[].mkAdd(sp.p, s[].mkInt(8)))):
           rest.add ch
       p.heap = rest
+  if l.seqResult and not p.done:
+    if res.fields.len == 0: failL "a seq result without a value", n
+    m["result.0"] = l.fold(p, res, n)
   if p.heap.len > 0:
     l.vc(p, s[].mkFalse(), "leak", "the routine gives back or frees all the memory it owns", n)
-  if res.t != NoTerm: m["result.0"] = res.t
-  elif l.resultUsed: failL "only scalar results are supported", n
+  if l.seqResult: discard
+  elif res.t != NoTerm: m["result.0"] = res.t
+  elif l.resultUsed: failL "only scalar and seq results are supported", n
   if not l.cur.ensures.cursorIsNil:
     let goal = s[].subst(s[].parseTerm(l.cur.ensures, l.specScope), m)
     l.vc(p, goal, "ensures", "the contract of `" & l.cur.name & "` holds", n)
 
-proc paramKind(l: Lg; t: Cursor): ParamKind =
+proc paramKind(l: var Lg; t: Cursor): ParamKind =
   if t.isTag("ptr") and l.isSeqType(kid(t, 0)): pkSeqRef
   elif l.isSeqType(t): pkSeqVal
   elif t.isTag("i") and kid(t, 0).intVal == 64: pkInt
+  elif not l.arrayElem(t).cursorIsNil: pkArr
   else: pkOther   # matches no contract
 
 proc matches(want, have: ParamKind): bool =
@@ -1131,8 +1439,10 @@ proc verify(l: var Lg; decl: Cursor; c: Contract) =
   l.seqParams = @[]
   l.binding = initTable[string, Term]()
   l.huge = initTable[int64, Term]()
+  l.globals = initTable[string, Term]()
   l.resultUsed = not (k[2].isDot or k[2].isTag("void"))
-  l.resultSort = SInt
+  l.seqResult = l.resultUsed and l.isSeqType(k[2])
+  l.resultSort = if l.seqResult: SSeq else: SInt
   var p = Path(ovf: NoTerm)
   var paths: seq[Path] = @[]
   var i = 0
@@ -1164,6 +1474,12 @@ proc verify(l: var Lg; decl: Cursor; c: Contract) =
       l.binding["xs" & $i & ".0"] = xs
       l.binding["len" & $i & ".0"] = ln
       l.binding["data" & $i & ".0"] = d
+    of pkArr:
+      let xs = l.fresh("xs", SSeq)
+      l.assume(p, s[].mkEq(s[].mkApp("slen", @[xs], SInt), s[].mkInt(l.layout(t).count)))
+      p.setLocal(sym, Value(t: xs))
+      l.binding["p" & $i & ".0"] = s[].mkInt(0)
+      l.binding["xs" & $i & ".0"] = xs
     of pkSeqVal, pkSeqOwn:
       let ln = l.fresh("len", SInt)
       let d = l.fresh("data", SInt)
@@ -1224,6 +1540,7 @@ proc loadSpec(l: var Lg) =
                         of "seqref": pkSeqRef
                         of "seqown": pkSeqOwn
                         of "int": pkInt
+                        of "arr": pkArr
                         else: fatal "unknown parameter kind in the seq spec: " & t)
         elif x.isTag("requires"): c.requires = kid(x, 0)
         elif x.isTag("ensures"): c.ensures = kid(x, 0)

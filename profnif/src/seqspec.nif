@@ -13,4 +13,7 @@
  (contract "add" (params seqref int)
   (ensures (or (eq (seqof (zint)) ys0.0 (app sadd.0 xs0.0 p1.0))
                (eq (seqof (zint)) ys0.0 xs0.0))))
- (contract "=destroy" (params seqown)))
+ (contract "=destroy" (params seqown))
+ (contract "@" (params arr)
+  (ensures (or (eq (seqof (zint)) result.0 xs0.0)
+               (eq (seqof (zint)) result.0 (app snil.0))))))

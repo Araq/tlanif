@@ -318,6 +318,31 @@ proc subst*(s: var Store; t: Term; m: Table[string, Term]): Term =
       args.add b
     result = if changed: s.rebuild(t, args) else: t
 
+proc substVars*(s: var Store; t: Term; m: Table[string, Term]): Term =
+  ## Replaces free variables by the terms `m` maps their names to.
+  let n = s.nodes[t]
+  case n.op
+  of TVar:
+    result = m.getOrDefault(n.name, t)
+  of TBound, TInt, TTrue, TFalse:
+    result = t
+  of TForall, TExists:
+    let body = s.substVars(n.args[0], m)
+    var trs: seq[seq[Term]] = @[]
+    for tr in n.triggers:
+      var x: seq[Term] = @[]
+      for p in tr: x.add s.substVars(p, m)
+      trs.add x
+    result = s.mkQuant(n.op, n.binders, trs, body)
+  else:
+    var args: seq[Term] = @[]
+    var changed = false
+    for a in n.args:
+      let b = s.substVars(a, m)
+      if b != a: changed = true
+      args.add b
+    result = if changed: s.rebuild(t, args) else: t
+
 # ------------------------------------------------------------ printing
 
 proc sortToNif*(so: Sort): string =

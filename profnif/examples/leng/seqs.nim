@@ -1,6 +1,6 @@
 # The Leng instances of `seq[int]`'s primitives, proven against the seq spec
 # by `profnif` on the `.c.nif` file: `len`, `[]`, `[]=` and `add` through the
-# global, `=destroy` through the local of `work`.
+# global, `=destroy` through the local of `work`, `@` in `fill`.
 import std/syncio
 
 var s: seq[int] = @[]
@@ -17,3 +17,9 @@ proc work(n: int) =
   echo b[0], " ", b.len, " ", a.len
 
 work(3)
+
+proc fill(n: int) =
+  let a = @[n, n + 1, n + 2]
+  echo a.len
+
+fill(4)

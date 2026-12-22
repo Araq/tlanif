@@ -257,7 +257,7 @@ if "$NIMONY" c --nimcache:"$WORK/nc-seqs" examples/leng/seqs.nim > "$WORK/seqs.l
   lgsuffix=$(basename "${b%.build.nif}")
   lgfile="$WORK/nc-seqs/c/$lgsuffix/$lgsuffix.c.nif"
   if bin/profnif "$lgfile" --out:"$WORK/lg" > "$WORK/lg.log" 2>&1 &&
-      grep -q "^profnif: leng: 5 routines" "$WORK/lg.log" &&
+      grep -q "^profnif: leng: 6 routines" "$WORK/lg.log" &&
       bin/profcheck "$lgfile" "$WORK/lg.cert.nif" > "$WORK/lgc.log" 2>&1; then
     echo "ok   leng: $(grep "obligations proved" "$WORK/lg.log" | sed "s/^profnif: //"), checked"
   else
@@ -295,6 +295,12 @@ if "$NIMONY" c --nimcache:"$WORK/nc-seqs" examples/leng/seqs.nim > "$WORK/seqs.l
   lgmutant elemidx 's/(data\.0 0\))L\.0(\S*\)elem\.)/${1}elem.2$2/' 'the element written is within its array'
   lgmutant appendval 's/(data\.0 0\)L\.0\S*\))elem\.2/${1}L.0/' 'the contract of `add` holds'
   lgmutant nodealloc 's/(:=destroy\..*?)\(call\S* dealloc\.1\.sysvq0asl\s*\(conv\S*\s*\(ptr\S*\s*\(void\)\)\s*\(conv\s*\(ptr\S*\s*\(void\)\)\s*\(dot s\.\d+\S* data\.0 0\)\)\)\)/$1/s' 'frees all the memory it owns'
+  # `@` fills its buffer in a loop: a wrong value, a read past the array, one
+  # element too many, a stride the invariant does not cover
+  lgmutant constval 's/\(at\@2 a\.\d+.*?0\@[^)]*\)\)\)\)\)/7/s' 'the contract of `@` holds'
+  lgmutant shifted 's/(\(at\@2 a\.\d+.*?\(i 64\))0\@/${1}1\@/s' 'the index is within the array'
+  lgmutant bound 's/(\(lt (i\.\d+)~2.*?\(i 64\))2\@(.*?\(lt \2~2.*?\(i 64\))2\@/${1}3\@${3}3\@/s' 'the index is within the array'
+  lgmutant stride 's/(\(at\@2 a\.\d+.*?i\.\d+\@4 )1\)\)\)/${1}2)))/s' 'counting up by one'
 else
   fail "examples/leng/seqs.nim does not compile"
 fi

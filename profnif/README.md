@@ -41,7 +41,7 @@ search for one obligation.
 `profnif` also accepts a Leng module: the `.c.nif` file lengcgen writes
 into `nc/c/<main>/`. It proves the instances of the primitives in
 `src/seqspec.nif` against their abstract contracts: `seq[int]`'s `len`,
-`[]`, `[]=`, `add` and `=destroy`. The proofs run over a byte-addressed
+`[]`, `[]=`, `add`, `=destroy` and `@`. The proofs run over a byte-addressed
 symbolic heap. On entry a `seq` is unfolded into its representation: no
 buffer, or an allocation holding the initialized elements followed by raw
 free capacity. On exit it is folded back by walking the buffer.
@@ -55,9 +55,10 @@ free capacity. On exit it is folded back by walking the buffer.
   writing past a block, and leaks are all obligations that fail.
 - `keepovf`/`ovf` forks into paths with a constant flag; `div` and `shr` by
   a constant are floor division.
-- A `while` loop that only computes locals is checked under the invariant
-  "true", plus the direction of its counters. Loops over the heap come with
-  slice 3.
+- A `while` loop may compute locals and fill an array element by element
+  (`@`). lengvc chooses its invariant and checks it like any other
+  obligation: on entry, and after one run of the body from an arbitrary
+  state that satisfies it. A wrong choice can only make a proof fail.
 
 64-bit values are kept within 2^56, and literals beyond that are abstract.
 That leaves the int64 proof arithmetic room to scale bounds by element
