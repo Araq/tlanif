@@ -586,10 +586,26 @@ Slices:
 4. **The bridge.** M1's built-in sequence theory for `seq[int]` replaced by
    the contracts proven here; then `string`, then other instances.
 
-Status: slice 1 is done (`src/lengvc.nim`, the contracts in
-`src/seqspec.nif`). Fold and unfold are fixed at entry and exit for now. The
-empty buffer's abstract value is a constant `snil`, because the engine has no
-extensionality.
+Status: slices 1 and 2 are done (`src/lengvc.nim`, the contracts in
+`src/seqspec.nif`). `len`, `[]`, `[]=`, `add` and `=destroy` of `seq[int]`
+are proven and checked, about 10K obligations in 2 seconds.
+- **Fold and unfold.** For now they happen only at entry and exit.
+- **The empty buffer** has the constant `snil` as its abstract value, because
+  the engine has no extensionality.
+- **`add`'s contract** has to admit failure: when `realloc` refuses and
+  `oomHandler` returns, the seq stays as it was.
+- **What moved to slice 3.** `newSeqUninit` needs a predicate for a
+  partially initialized seq; it goes with `=dup`. `=wasMoved` is inlined
+  wherever it is used.
+- **int64 headroom.** The certificates check in int64, so lengvc keeps 64-bit
+  values within 2^56, literals beyond that are abstract, and the trusted
+  allocator gives out at most 2^53 bytes. That leaves room to scale bounds by
+  element sizes.
+- **What lifts it.** A bigint in the kernel's `farkas` check removes the need
+  for this headroom.
+- **Engine changes.** The engine (untrusted) gained integer-rounding cuts. It
+  also gained fallback certificates for when the simplex's combination does
+  not fit int64.
 
 **M5: bits.** SAT + bit-blasting with DRAT certificates. `cast`, shifts,
 masks, fixed-width overflow behaviour.

@@ -251,27 +251,31 @@ else
   fail "examples/tv/passive.nim does not compile"
 fi
 
-# M4: the Leng instances of `seq[int]`'s `len`, `[]` and `[]=` over the heap
+# M4: the Leng instances of `seq[int]`'s primitives over the heap
 if "$NIMONY" c --nimcache:"$WORK/nc-seqs" examples/leng/seqs.nim > "$WORK/seqs.log" 2>&1; then
   b=$(ls "$WORK"/nc-seqs/*.build.nif | head -1)
   lgsuffix=$(basename "${b%.build.nif}")
   lgfile="$WORK/nc-seqs/c/$lgsuffix/$lgsuffix.c.nif"
   if bin/profnif "$lgfile" --out:"$WORK/lg" > "$WORK/lg.log" 2>&1 &&
-      grep -q "^profnif: leng: 3 routines" "$WORK/lg.log" &&
+      grep -q "^profnif: leng: 5 routines" "$WORK/lg.log" &&
       bin/profcheck "$lgfile" "$WORK/lg.cert.nif" > "$WORK/lgc.log" 2>&1; then
     echo "ok   leng: $(grep "obligations proved" "$WORK/lg.log" | sed "s/^profnif: //"), checked"
   else
     fail "leng proofs of examples/leng/seqs.nim:"
     cat "$WORK/lg.log" "$WORK/lgc.log"
   fi
-  # lgmutant NAME PERL-SUBSTITUTION EXPECTED-MESSAGE: a mutated Leng module
+  # lgmutant NAME PERL-SUBSTITUTION EXPECTED-MESSAGE: a mutated Leng module,
+  # next to the Leng of the modules it calls and below its `.s.nif`
   lgmutant() {
     d="$WORK/lg-$1"
-    mkdir -p "$d"
-    perl -0pe "$2" "$lgfile" > "$d/m.c.nif"
-    if cmp -s "$lgfile" "$d/m.c.nif"; then
+    rm -rf "$d"
+    mkdir -p "$d/c"
+    cp -R "$WORK/nc-seqs/c/$lgsuffix" "$d/c/"
+    cp "$WORK/nc-seqs/$lgsuffix.s.nif" "$d/"
+    perl -0pe "$2" "$lgfile" > "$d/c/$lgsuffix/$lgsuffix.c.nif"
+    if cmp -s "$lgfile" "$d/c/$lgsuffix/$lgsuffix.c.nif"; then
       fail "leng mutant $1 did not change the module"
-    elif bin/profnif "$d/m.c.nif" > "$d/log" 2>&1; then
+    elif bin/profnif "$d/c/$lgsuffix/$lgsuffix.c.nif" --out:"$d/out" > "$d/log" 2>&1; then
       fail "leng mutant $1 was proven"
     elif grep -q -- "$3" "$d/log"; then
       echo "ok   leng mutant $1: $(grep -m1 -- "$3" "$d/log" | sed 's/.*Error: //')"
@@ -285,6 +289,12 @@ if "$NIMONY" c --nimcache:"$WORK/nc-seqs" examples/leng/seqs.nim > "$WORK/seqs.l
   lgmutant wrongval 's/(data\.0 0\)i\.\d+\S*\))elem\.(\d+)/${1}i.2/' 'the contract of `\[\]=` holds'
   lgmutant wrongidx 's/(data\.0 0\))i\.(\d+)(\S*\)elem\.)/${1}elem.3$3/' 'the element written is within its array'
   lgmutant wrongaddr 's/(\(haddr\S*\s*\(deref s\.\d+\)\)\)data\.0 0\))i\.\d+/${1}0/' 'the contract of `\[\]` holds'
+  lgmutant noinc 's/(\(deref\S* `desugar\.0\))1\)/${1}0)/' 'the seq.s length is the number of its elements'
+  lgmutant nodata 's/\(asgn\S*\s*\(dot\S*\s*\(deref\S* s\.\d+\S*\)data\.0 0\)p`h\.\d+\S*\)//' 'owns the memory it writes'
+  lgmutant fullcap 's/\(lt (`x\.\d+)~B/(lt (add (i 64) $1 8)/' 'the write is within the block'
+  lgmutant elemidx 's/(data\.0 0\))L\.0(\S*\)elem\.)/${1}elem.2$2/' 'the element written is within its array'
+  lgmutant appendval 's/(data\.0 0\)L\.0\S*\))elem\.2/${1}L.0/' 'the contract of `add` holds'
+  lgmutant nodealloc 's/(:=destroy\..*?)\(call\S* dealloc\.1\.sysvq0asl\s*\(conv\S*\s*\(ptr\S*\s*\(void\)\)\s*\(conv\s*\(ptr\S*\s*\(void\)\)\s*\(dot s\.\d+\S* data\.0 0\)\)\)\)/$1/s' 'frees all the memory it owns'
 else
   fail "examples/leng/seqs.nim does not compile"
 fi

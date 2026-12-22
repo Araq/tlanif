@@ -296,21 +296,103 @@ proc farkasJust(br: Branch; s: var Store; extra: seq[Term]; extraNames: seq[stri
   if scale != 1: result.add " (scale " & $scale & ")"
   result.add ")"
 
-proc liaConflict(e: var Engine; br: var Branch; s: var Store): bool =
+proc mulOk(a, b: int64; r: var int64): bool =
+  r = a *% b
+  result = a == 0 or (r div a == b and not (a == -1 and b == low(int64)))
+
+proc boundsConflict(rows: seq[Row]; coefs: var seq[int64]): bool =
+  ## Two rows over the same single atom that contradict each other:
+  ## `a*x + c <= 0` and `-b*x + d <= 0` with `a, b > 0` and `b*c + a*d > 0`.
+  ## Exact int64 arithmetic, so huge bounds are no problem.
   result = false
+  for i in 0 ..< rows.len:
+    if rows[i].coefs.len != 1 or rows[i].coefs[0][1] <= 0: continue
+    for j in 0 ..< rows.len:
+      if rows[j].coefs.len != 1 or rows[j].coefs[0][1] >= 0: continue
+      if rows[i].coefs[0][0] != rows[j].coefs[0][0]: continue
+      let a = rows[i].coefs[0][1]
+      let b = 0 - rows[j].coefs[0][1]
+      var x = 0'i64
+      var y = 0'i64
+      if not mulOk(b, rows[i].c, x) or not mulOk(a, rows[j].c, y): continue
+      let sum = x +% y
+      if (x >= 0 and y >= 0 and sum < 0) or (x < 0 and y < 0 and sum >= 0): continue
+      if sum > 0:
+        coefs = newSeq[int64](rows.len)
+        coefs[i] = b
+        coefs[j] = a
+        return true
+
+proc subsetSolve(atoms: int; rows: seq[Row]; keep: seq[bool]; coefs: var seq[int64]): bool =
+  ## `solve` on the rows `keep` selects; `coefs` indexed like `rows`.
+  var sub: seq[Row] = @[]
+  var idx: seq[int] = @[]
+  for i, row in rows:
+    if keep[i]:
+      sub.add row
+      idx.add i
+  var sc: seq[int64] = @[]
+  result = sub.len < rows.len and solve(atoms, sub, sc) == 1
+  if result:
+    coefs = newSeq[int64](rows.len)
+    for j, i in idx: coefs[i] = sc[j]
+
+proc liaJust(br: Branch; s: var Store; extra: seq[Term]; extraNames: seq[string];
+             atoms: int; rows: seq[Row]; rowFact: seq[(int, int)]; target: Term;
+             premises: var seq[string]; derive = false): string =
+  ## A `farkas` justification that `rows` conflict, or "". The certificate
+  ## must check in int64 the way the kernel checks it, so when the simplex's
+  ## does not, others are tried: two bounds of one atom (exact, so huge
+  ## bounds are no problem), the simplex without one row of the failed
+  ## certificate at a time, and without the rows that hold huge constants.
+  result = ""
+  var tried: seq[seq[int64]] = @[]
+  var coefs: seq[int64] = @[]
+  let r = solve(atoms, rows, coefs)
+  if r == 0: return
+  var cands: seq[seq[int64]] = @[]
+  if r == 1: cands.add coefs
+  var bc: seq[int64] = @[]
+  if boundsConflict(rows, bc): cands.add bc
+  var round = 0
+  while cands.len > 0 and round < 12:
+    let c = cands[0]
+    cands.delete 0
+    inc round
+    if c in tried: continue
+    tried.add c
+    var ps: seq[string] = @[]
+    result = br.farkasJust(s, extra, extraNames, rows, rowFact, c, target, ps, derive)
+    if result.len > 0:
+      premises = ps
+      return
+    if round == 1:
+      # another conflict, without each row this one needed
+      for i in 0 ..< rows.len:
+        if c[i] != 0:
+          var keep = newSeq[bool](rows.len)
+          for j in 0 ..< rows.len: keep[j] = j != i
+          var sc: seq[int64] = @[]
+          if subsetSolve(atoms, rows, keep, sc): cands.add sc
+      const Huge = 1'i64 shl 40
+      var keep = newSeq[bool](rows.len)
+      for i, row in rows:
+        keep[i] = row.c > -Huge and row.c < Huge
+        for (_, k) in row.coefs:
+          if k <= -Huge or k >= Huge: keep[i] = false
+      var sc: seq[int64] = @[]
+      if subsetSolve(atoms, rows, keep, sc): cands.add sc
+  result = ""
+
+proc liaConflict(e: var Engine; br: var Branch; s: var Store): bool =
   var atomIdx = initTable[Term, int]()
   var rowFact: seq[(int, int)] = @[]
   let rows = br.liaRows(s, @[], atomIdx, rowFact)
-  var coefs: seq[int64] = @[]
-  let r = solve(atomIdx.len, rows, coefs)
-  if br.trace: echo "  [lia] rows=", rows.len, " atoms=", atomIdx.len, " result=", r
-  if r == 1:
-    var premises: seq[string] = @[]
-    let just = br.farkasJust(s, @[], @[], rows, rowFact, coefs, s.mkFalse(), premises)
-    if br.trace: echo "  [lia] farkas: ", just
-    if just.len > 0:
-      discard e.emit(br, s, s.mkFalse(), just, premises)
-      result = true
+  var premises: seq[string] = @[]
+  let just = br.liaJust(s, @[], @[], atomIdx.len, rows, rowFact, s.mkFalse(), premises)
+  if br.trace: echo "  [lia] rows=", rows.len, " atoms=", atomIdx.len, " farkas: ", just
+  result = just.len > 0
+  if result: discard e.emit(br, s, s.mkFalse(), just, premises)
 
 proc liaRefutes(br: Branch; s: var Store; lit: Term; name: string;
                 just: var string; premises: var seq[string]): bool =
@@ -318,11 +400,8 @@ proc liaRefutes(br: Branch; s: var Store; lit: Term; name: string;
   var atomIdx = initTable[Term, int]()
   var rowFact: seq[(int, int)] = @[]
   let rows = br.liaRows(s, @[lit], atomIdx, rowFact)
-  var coefs: seq[int64] = @[]
-  result = false
-  if solve(atomIdx.len, rows, coefs) == 1:
-    just = br.farkasJust(s, @[lit], @[name], rows, rowFact, coefs, s.mkFalse(), premises)
-    result = just.len > 0
+  just = br.liaJust(s, @[lit], @[name], atomIdx.len, rows, rowFact, s.mkFalse(), premises)
+  result = just.len > 0
 
 # ---------------------------------------------------------------- propagation
 
@@ -479,12 +558,10 @@ proc deriveLe(e: var Engine; br: var Branch; s: var Store; target: Term): string
   var atomIdx = initTable[Term, int]()
   var rowFact: seq[(int, int)] = @[]
   let rows = br.liaRows(s, @[s.mkNot(target)], atomIdx, rowFact)
-  var coefs: seq[int64] = @[]
-  if solve(atomIdx.len, rows, coefs) == 1:
-    var premises: seq[string] = @[]
-    let just = br.farkasJust(s, @[s.mkNot(target)], @["?"], rows, rowFact, coefs,
-                             target, premises, derive = true)
-    if just.len > 0: result = e.emit(br, s, target, just, premises)
+  var premises: seq[string] = @[]
+  let just = br.liaJust(s, @[s.mkNot(target)], @["?"], atomIdx.len, rows, rowFact,
+                        target, premises, derive = true)
+  if just.len > 0: result = e.emit(br, s, target, just, premises)
 
 proc eqPropagate(e: var Engine; br: var Branch; s: var Store): bool =
   ## Equalities linear arithmetic entails between integer arguments that
@@ -748,6 +825,65 @@ proc split(e: var Engine; br: var Branch; s: var Store): bool =
   br.closed = true
   result = true
 
+proc gcd64(a, b: int64): int64 =
+  var x = abs(a)
+  var y = abs(b)
+  while y != 0:
+    let t = x mod y
+    x = y
+    y = t
+  result = x
+
+proc cutPropagate(e: var Engine; br: var Branch; s: var Store): bool =
+  ## Integer rounding, which rational arithmetic misses: two linear facts
+  ## of at most two atoms each, one atom eliminated, the rest's coefficients
+  ## sharing a divisor `g > 1`: `8x - 8y - 7 <= 0` becomes `x - y <= 0`.
+  ## Derived through `deriveLe`, so the kernel checks it (`farkas` `scale`).
+  result = false
+  var rows: seq[Lin] = @[]
+  for id in br.linear:
+    var l = Lin()
+    var signed = false
+    if linOfLiteral(s, br.facts[id], l, signed) and l.items.len in 1..2:
+      rows.add l
+      if signed:
+        rows.add s.linAdd(Lin(), -1, l)
+  var made = 0
+  for i in 0 ..< rows.len:
+    for j in i + 1 ..< rows.len:
+      for (ka, a) in rows[i].items:
+        for (kb, b) in rows[j].items:
+          if a != b or (ka > 0) == (kb > 0): continue
+          # eliminate `a`: |kb| * row_i + |ka| * row_j
+          let comb = s.linAdd(s.linAdd(Lin(), abs(kb), rows[i]), abs(ka), rows[j])
+          if s.overflow: return false
+          var g = 0'i64
+          var rest: seq[(int64, Term)] = @[]
+          for (k, t) in comb.items:
+            if t != a and k != 0:
+              rest.add (k, t)
+          # equal atoms may still be listed twice: combine
+          var acc = initTable[Term, int64]()
+          for (k, t) in rest: acc[t] = acc.getOrDefault(t) + k
+          var items: seq[(int64, Term)] = @[]
+          for t, k in acc:
+            if k != 0:
+              items.add (k, t)
+              g = gcd64(g, k)
+          if items.len == 0 or g <= 1 or comb.c mod g == 0: continue
+          # sum(k*t) + c <= 0  ==>  sum(k/g * t) - floor(-c/g) <= 0
+          let negc = 0 - comb.c
+          var fl = negc div g
+          if negc mod g != 0 and negc < 0: dec fl
+          var t = Lin(c: 0 - fl)
+          for (k, x) in items: t.items.add (k div g, x)
+          let target = s.mkLeZero(s.mkLinRaw(t))
+          if s.op(target) != TLe or br.byTerm.hasKey(target): continue
+          if e.deriveLe(br, s, target).len > 0:
+            result = true
+            inc made
+            if made >= 8: return
+
 proc refute(e: var Engine; br: var Branch; s: var Store): bool =
   ## Closes the branch; its steps go to `br.steps`.
   while true:
@@ -767,6 +903,7 @@ proc refute(e: var Engine; br: var Branch; s: var Store): bool =
     if e.ematch(br, s): continue
     if e.gaveUp.len > 0: return false
     if e.eqPropagate(br, s): continue
+    if e.cutPropagate(br, s): continue
     return e.split(br, s)
 
 # ---------------------------------------------------------------- proofs

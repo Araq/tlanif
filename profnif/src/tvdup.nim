@@ -579,27 +579,6 @@ proc rawSame(t: var TvDup; a, b: Cursor; where: var Cursor): bool =
 
 # ---------------------------------------------------------------- ownership
 
-proc eqTree*(a, b: Cursor): bool =
-  ## Structural equality, line information ignored.
-  if a.kind != b.kind: return false
-  case a.kind
-  of TagLit:
-    if a.cursorTagId != b.cursorTagId: return false
-    let ka = kids(a)
-    let kb = kids(b)
-    if ka.len != kb.len: return false
-    for i in 0 ..< ka.len:
-      if not eqTree(ka[i], kb[i]): return false
-    result = true
-  of Symbol, SymbolDef: result = a.symId == b.symId
-  of IntLit: result = a.intVal == b.intVal
-  of UIntLit: result = a.uintVal == b.uintVal
-  of StrLit, Ident: result = a.strVal == b.strVal
-  of CharLit: result = a.charLit == b.charLit
-  of FloatLit: result = a.floatVal == b.floatVal
-  of DotToken: result = true
-  else: result = false
-
 proc stripValue(n: Cursor): Cursor =
   ## Looks through conversions and statement-list expressions at the value.
   result = n

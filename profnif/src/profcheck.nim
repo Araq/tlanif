@@ -111,6 +111,7 @@ proc main() =
   else:
     g = initGen(input, paths, srcDirs)
     g.generate()
+  if g.s.overflow: quit "Error: profcheck: constant arithmetic overflowed while generating the obligations"
   var buf = parseFromFile(certFile, 1000, g.p.pool, g.p.tags)
   let root = beginRead(buf)
   if not root.isTag("cert"): quit "Error: profcheck: not a certificate: " & certFile
@@ -133,6 +134,10 @@ proc main() =
     else:
       verdicts.add " (rejected " & v.name & " " & nifStr(k.err) & ")\n"
       report.add v.where & " Error: proof of " & v.desc & " rejected: " & k.err & "\n"
+  if g.s.overflow:
+    # a term built while checking may have wrapped: no verdict can be trusted
+    report.add "Error: constant arithmetic overflowed while checking\n"
+    proved = 0
   verdicts.add ")\n"
   try: writeFile base & ".verdict.nif", verdicts
   except: quit "Error: profcheck: cannot write " & base & ".verdict.nif"

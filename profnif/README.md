@@ -38,14 +38,30 @@ search for one obligation.
 
 ## Leng: the heap (M4)
 
-`profnif` also accepts a Leng module, the `.c.nif` file lengcgen writes into
-`nc/c/<main>/`. It proves the instances of the primitives in
-`src/seqspec.nif` (so far `seq[int]`'s `len`, `[]` and `[]=`) against
-their abstract contracts. The proofs run over a byte-addressed symbolic heap.
-On entry a `seq` is unfolded into its representation: no buffer, or an
-allocation holding the initialized elements followed by the free capacity.
-On exit it is folded back. Reads of memory nothing wrote, accesses outside
-what the routine owns, and leaks are all obligations that fail.
+`profnif` also accepts a Leng module: the `.c.nif` file lengcgen writes
+into `nc/c/<main>/`. It proves the instances of the primitives in
+`src/seqspec.nif` against their abstract contracts: `seq[int]`'s `len`,
+`[]`, `[]=`, `add` and `=destroy`. The proofs run over a byte-addressed
+symbolic heap. On entry a `seq` is unfolded into its representation: no
+buffer, or an allocation holding the initialized elements followed by raw
+free capacity. On exit it is folded back by walking the buffer.
+
+- Calls are inlined from the Leng of the module that defines them, which
+  lengcgen writes next to the main one (`recalcCap`, `seqFenceExit`).
+- The allocator (`alloc`, `realloc`, `dealloc`, `allocatedSize`,
+  `oomHandler`) has trusted contracts. It is recognized only as
+  `std/system`'s, which the module's `.s.nif` names.
+- Reading memory nothing wrote, touching memory the routine doesn't own,
+  writing past a block, and leaks are all obligations that fail.
+- `keepovf`/`ovf` forks into paths with a constant flag; `div` and `shr` by
+  a constant are floor division.
+- A `while` loop that only computes locals is checked under the invariant
+  "true", plus the direction of its counters. Loops over the heap come with
+  slice 3.
+
+64-bit values are kept within 2^56, and literals beyond that are abstract.
+That leaves the int64 proof arithmetic room to scale bounds by element
+sizes.
 
 ```
 nimony c --nimcache:nc examples/leng/seqs.nim

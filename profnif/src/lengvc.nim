@@ -6,69 +6,97 @@
 #
 
 ## The obligation generator for Leng, the IR lengcgen hands to the back
-## ends, per instance (`seq[int]`'s `[]=` as it is compiled). Like `vcgen` it
+## ends, per instance (`seq[int]`'s `add` as it is compiled). Like `vcgen` it
 ## is trusted, makes no choices and has no search: the engine proves what it
 ## emits, the checker emits it again.
 ##
 ## **Memory.** Bytes at integer addresses; a pointer is its address, `nil`
-## is 0, there is no provenance. A path owns a list of chunks:
+## is 0, there is no provenance. A path owns a list of disjoint chunks:
 ##
-## - a *cell*: `size` bytes at `base` holding one scalar value, or nothing
-##   when nothing wrote it;
+## - a *cell*: `size` bytes at `base` holding one scalar value;
 ## - an *arr*: `len` elements of `size` bytes from `base`, initialized, with
 ##   the values `xs` (a sequence);
-## - a *uarr*: `len` elements of `size` bytes from `base` nothing wrote;
+## - a *raw* region: `len` bytes from `base` that nothing wrote;
 ## - an *alloc*: the allocation token of a block at `base` of `len` bytes.
 ##
-## Chunks are disjoint. An access finds its chunk by the canonical linear form
-## of its address: equal to a cell's base, or `base + size*j` of an arr, with
-## `0 <= j < len` an obligation. A read of a uarr, or of memory no chunk
-## covers, is an obligation that does not hold: reading what nothing wrote is
-## an error, and so is touching what the routine does not own.
+## An access finds its chunk by the canonical linear form of its address:
+## equal to a cell's base, `base + size*j` of an arr (`0 <= j < len` is an
+## obligation), or a constant offset into a raw region. A read of raw memory
+## or of memory no chunk covers is an obligation that does not hold: reading
+## what nothing wrote is an error, and so is touching what the routine does
+## not own. A write into a raw region splits it around a new cell.
 ##
 ## **Contracts.** Leng has lost the source's contracts, so they come from a
 ## spec file (`seqspec.nif`) over the abstract values of the `seq`
 ## parameters: `xsN` on entry, `ysN` on exit. The representation predicate
-## of `seq[T]` with value `v` and abstract value `xs`:
+## of `seq[int]` with value `v` and abstract value `xs`:
 ##
-##   v.len = slen(xs), and either v.data = nil and v.len = 0, or v.data is
-##   an allocation of c bytes holding arr(v.data, v.len, xs) followed by
-##   uarr(v.data + v.len*sizeof(T), cap - v.len), where cap = c div sizeof(T)
-##   and allocatedSize(v.data) = c.
+##   v.len = slen(xs), and either v.data = nil, v.len = 0 and xs = snil, or
+##   v.data is a block of c bytes (its alloc token) holding
+##   arr(v.data, v.len, xs) followed by raw(v.data + 8*v.len, c - 8*v.len).
 ##
-## On entry it is unfolded into its two cases, two paths; on exit it is
-## folded again: an alloc chunk at the data pointer selects the second case.
-## Every chunk must be accounted for then: what is left over leaked.
+## On entry it is unfolded into its two cases, two paths. On exit it is
+## folded again: the buffer is walked from `v.data`, an arr, then cells
+## (appended with `sadd`), then the raw tail up to the block's end. Every
+## chunk must be accounted for then: what is left over leaked. A `seq` the
+## routine takes over (`seqown`, a destructor's parameter) is not folded: it
+## must be gone.
 ##
-## Integers are mathematical; every arithmetic operation owes an obligation
-## that its result fits its type, so machine arithmetic, wrapping or not,
-## agrees. A call to `panic` ends the path: the program stops.
+## **Calls.** Calls are inlined, from the module or the Leng of the module
+## that defines the callee (next to the main one), each with an environment of
+## its own. The allocator is outside the island; its contracts are trusted:
+##
+## - `alloc(n)`: nil, or a new block of `c` bytes, `n <= c <= 2^53`, raw;
+## - `realloc(p, n)`: `alloc(n)` when `p` is nil; else nil with the block
+##   untouched, or a new block of `c` bytes, `n <= c <= 2^53`, holding the
+##   block's contiguous initialized prefix (which must fit into `n` bytes);
+## - `dealloc(p)`: frees the block and everything in it;
+## - `allocatedSize(p)`: the block's size;
+## - `oomHandler(n)` returns and does not touch the routine's memory.
+##
+## A call to `panic` ends the path: the program stops.
+##
+## **Integers** are mathematical; every arithmetic operation owes an
+## obligation that its result fits its type, so machine arithmetic, wrapping
+## or not, agrees. A 64-bit result must stay within 2^56 (see `Big`).
+## `keepovf` sets the overflow flag only when its result leaves that range,
+## and keeps the exact result when the flag is clear. `div` and `shr` by a
+## constant are floor division, with an obligation that the operand is not
+## negative.
+##
+## **Loops.** Without invariants (slice 3), a loop is accepted in the form
+## lengcgen gives `while`, `ite C (loop (BODY (continue C)))`, when its body
+## writes no memory, calls nothing and does not leave: the locals it assigns
+## become arbitrary, its body is checked once under `C`, and the program goes
+## on under `not C`.
 
-import std / [tables, sets, syncio, strutils, assertions, compilation]
+import std / [tables, sets, syncio, strutils, assertions, compilation, os]
 import terms, ir, logicio, vcgen
 
 const
   SpecText* = staticRead("seqspec.nif")
   PtrSize = 8
+  MaxBlock = 1'i64 shl 53        ## no block is larger (trusted allocator contract)
+  MaxInline = 16                 ## nested inlined calls
+  Big = 1'i64 shl 56             ## 64-bit values are kept within this
 
 type
   LType = object
     size: int         ## bytes
     isObj: bool
     fields: seq[(string, int, Cursor)]  ## object: field name, offset, type
-    elem: Cursor      ## ptr/aptr: what it points to
     isBool: bool
     bits: int         ## integers: width, for range obligations; 0 otherwise
 
   ChunkKind = enum
-    ckCell, ckArr, ckUArr, ckAlloc
+    ckCell, ckArr, ckRaw, ckAlloc
 
   Chunk = object
     kind: ChunkKind
     base: Term
-    size: int         ## cell: its size; arr/uarr: an element's size
-    val: Term         ## cell: its value or NoTerm; arr: the elements (a seq)
-    len: Term         ## arr/uarr: element count; alloc: bytes
+    size: int         ## cell: its size; arr: an element's size
+    val: Term         ## cell: its value; arr: the elements (a seq)
+    len: Term         ## arr: element count; raw, alloc: bytes
 
   Value = object
     ## A scalar is `t`; an object is its fields.
@@ -78,6 +106,11 @@ type
   Frame = object
     list: Cursor
     idx: int
+    call: bool                      ## an inlined call: what to restore
+    dest: Cursor                    ## the local its result goes to, or nil
+    env: Table[SymId, Value]
+    defined: HashSet[SymId]
+    types: Table[SymId, Cursor]
 
   Path = object
     env: Table[SymId, Value]
@@ -86,10 +119,12 @@ type
     heap: seq[Chunk]
     hyps: seq[Term]
     frames: seq[Frame]
+    ovf: Term                       ## the overflow flag, NoTerm before `keepovf`
+    loopBody: bool                  ## checking a loop body: it ends at `continue`
     done: bool
 
   ParamKind = enum
-    pkInt, pkSeqVal, pkSeqRef, pkOther
+    pkInt, pkSeqVal, pkSeqRef, pkSeqOwn, pkOther
 
   Contract = object
     name: string
@@ -107,11 +142,13 @@ type
     g*: Gen
     contracts: seq[Contract]
     specBuf: TokenBuf
-    types: Table[string, Cursor]   ## type declarations of the module
+    dir: string                    ## where the Leng modules are
+    types: Table[string, Cursor]   ## type declarations, by symbol
+    procs: Table[string, Cursor]   ## routines with a body, by symbol
+    loaded: HashSet[string]        ## modules loaded for their routines
     routine: string
     where: string
     seqParams: seq[SeqParam]
-    paramTerms: seq[Term]
     resultSort: Sort
     checked*: seq[string]          ## the routines with a contract
     cur: Contract
@@ -119,9 +156,41 @@ type
     binding: Table[string, Term]   ## spec variable -> its term on entry
     vars: seq[(string, Sort)]      ## the variables of the routine so far
     resultUsed: bool
+    huge: Table[int64, Term]       ## literals beyond `Big`, as variables
+    sysSuffix: string              ## `std/system`'s module suffix
 
 proc failL(msg: string; n: Cursor) {.noreturn.} =
   fatal "leng: " & msg & " " & infoStr(n)
+
+# ---------------------------------------------------------------- modules
+
+proc fullName(l: Lg; s: SymId; suffix: string): string =
+  ## A module's own definitions are written without the module suffix.
+  result = l.g.p.symName(s)
+  if result.endsWith(".") and suffix.len > 0: result.add suffix
+
+proc index(l: var Lg; root: Cursor; suffix: string) =
+  for d in kids(root):
+    if d.isTag("type"):
+      l.types[l.fullName(kid(d, 0).symId, suffix)] = d
+      l.types[l.g.p.symName(kid(d, 0).symId)] = d
+    elif d.isTag("proc") and kids(d).len == 5 and kids(d)[4].isTag("stmts"):
+      l.procs[l.fullName(kid(d, 0).symId, suffix)] = d
+    elif d.isTag("stmts"):
+      l.index(d, suffix)
+
+proc moduleOfName(name: string): string =
+  ## `recalcCap.0.sysvq0asl` -> `sysvq0asl`
+  let i = name.rfind('.')
+  result = if i >= 0: name.substr(i + 1) else: ""
+
+proc findProc(l: var Lg; s: SymId): Cursor =
+  let name = l.g.p.symName(s)
+  let m = moduleOfName(name)
+  if not l.procs.hasKey(name) and m.len > 0 and not l.loaded.containsOrIncl(m):
+    let f = l.dir / (m & ".c.nif")
+    if fileExists(f): l.index(l.g.p.loadFile(f), m)
+  result = l.procs.getOrDefault(name)
 
 # ---------------------------------------------------------------- types
 
@@ -154,7 +223,7 @@ proc layout(l: Lg; t: Cursor): LType =
       if bits < 0: bits = PtrSize * 8
       result = LType(size: bits div 8, bits: bits)
     of "bool": result = LType(size: 1, isBool: true)
-    of "ptr", "aptr": result = LType(size: PtrSize, elem: kid(t, 0))
+    of "ptr", "aptr": result = LType(size: PtrSize)
     else: failL "unsupported type " & tag(t), t
   else:
     failL "unsupported type", t
@@ -183,6 +252,13 @@ proc isSeqType(l: Lg; t: Cursor): bool =
 
 # ---------------------------------------------------------------- obligations
 
+proc assume(l: Lg; p: var Path; t: Term) =
+  ## A hypothesis; `false` ends the path: it cannot happen.
+  case l.g.s.op(t)
+  of TTrue: discard
+  of TFalse: p.done = true
+  else: p.hyps.add t
+
 proc fresh(l: var Lg; base: string; sort: Sort): Term =
   var b = ""
   for ch in base:
@@ -194,17 +270,28 @@ proc fresh(l: var Lg; base: string; sort: Sort): Term =
   l.vars.add (name, sort)
   result = l.g.s.mkVar(name, sort)
 
-proc vc(l: var Lg; p: Path; goal: Term; kind, desc: string; n: Cursor) =
+proc vc(l: var Lg; p: var Path; goal: Term; kind, desc: string; n: Cursor) =
+  ## An obligation; the path goes on assuming it (if it does not hold, the
+  ## program is rejected anyway). `true` needs no proof, a path that cannot
+  ## happen none at all.
+  if p.done or l.g.s.op(goal) == TTrue: return
   let w = infoStr(n)
   l.g.vcs.add Vc(name: "vc." & $l.g.vcs.len, kind: kind, where: (if w.len > 0: w else: l.where),
                  desc: desc, routine: l.routine, vars: l.vars, hyps: p.hyps, goal: goal)
+  if l.g.s.op(goal) != TFalse: p.hyps.add goal
+
+proc stop(l: var Lg; p: var Path; desc: string; n: Cursor) =
+  ## An obligation that does not hold: the path ends with it.
+  l.vc(p, l.g.s.mkFalse(), "memory", desc, n)
+  p.done = true
 
 proc rangeGoal(l: var Lg; x: Term; lt: LType): Term =
-  ## As in `vcgen`: a 64-bit result must stay within 2^62, which every
-  ## canonical term can express.
+  ## A 64-bit result must stay within 2^56, a stronger demand than its type
+  ## makes: int64 proofs must still be able to scale such a bound by small
+  ## factors (an element's size).
   let s = addr l.g.s
   if lt.bits >= 64:
-    let b = 1'i64 shl 62
+    let b = Big
     result = s[].mkAnd(s[].mkLe(s[].mkInt(0 - b), x), s[].mkLe(x, s[].mkInt(b)))
   elif lt.bits > 0:
     let half = 1'i64 shl (lt.bits - 1)
@@ -225,69 +312,121 @@ proc divLin(l: var Lg; d: Term; k: int): Term =
   result = l.g.s.mkLinRaw(r)
 
 proc findChunk(l: var Lg; p: Path; a: Term; size: int; j: var Term): int =
-  ## The chunk `a` falls into, and the element index for arrays.
+  ## The chunk `a` falls into: the element index for arrays, the byte
+  ## offset for raw regions. Cells first, then raw regions at a constant
+  ## offset, then arrays: `data + 8*len` is the free capacity's start, not an
+  ## element past the array's end.
   for i, c in p.heap:
-    case c.kind
-    of ckCell:
-      if c.base == a and c.size == size: return i
-    of ckArr, ckUArr:
-      if c.size == size:
-        let idx = l.divLin(l.g.s.mkSub(a, c.base), size)
-        if idx != NoTerm:
-          j = idx
-          return i
-    of ckAlloc: discard
+    if c.kind == ckCell and c.base == a and c.size == size: return i
+  for i, c in p.heap:
+    if c.kind == ckRaw:
+      let off = l.g.s.mkSub(a, c.base)
+      if l.g.s.op(off) == TInt and l.g.s[off].val >= 0:
+        j = off
+        return i
+  for i, c in p.heap:
+    if c.kind == ckArr and c.size == size:
+      let idx = l.divLin(l.g.s.mkSub(a, c.base), size)
+      if idx != NoTerm:
+        j = idx
+        return i
   result = -1
+
+proc inBlock(l: Lg; c: Chunk; b: Term): bool =
+  ## Does chunk `c` lie in the block at `b`: is its base `b + something`?
+  result = false
+  if c.base == b: return true
+  for (k, a) in l.g.s.linOf(c.base).items:
+    if a == b and k == 1: return true
+
+proc allocAt(p: Path; b: Term): int =
+  result = -1
+  for i, c in p.heap:
+    if c.kind == ckAlloc and c.base == b: return i
 
 proc load(l: var Lg; p: var Path; a: Term; lt: LType; n: Cursor): Term =
   var j = NoTerm
   let i = l.findChunk(p, a, lt.size, j)
   let sort = if lt.isBool: SBool else: SInt
   if i < 0:
-    l.vc(p, l.g.s.mkFalse(), "memory", "the routine owns the memory it reads", n)
-    p.done = true
+    l.stop(p, "the routine owns the memory it reads", n)
     return l.fresh("unowned", sort)
   let c = p.heap[i]
   case c.kind
   of ckCell:
-    if c.val == NoTerm:
-      l.vc(p, l.g.s.mkFalse(), "memory", "nothing reads memory before it is written", n)
-      p.done = true
-      result = l.fresh("uninit", sort)
-    else:
-      result = c.val
+    result = c.val
   of ckArr:
     l.vc(p, l.g.s.mkAnd(l.g.s.mkLe(l.g.s.mkInt(0), j), l.g.s.mkLt(j, c.len)), "memory",
          "the element read is within its array", n)
     result = l.g.s.mkApp("sat", @[c.val, j], SInt)
   else:
-    l.vc(p, l.g.s.mkFalse(), "memory", "nothing reads memory before it is written", n)
-    p.done = true
+    l.stop(p, "nothing reads memory before it is written", n)
     result = l.fresh("uninit", sort)
 
 proc store(l: var Lg; p: var Path; a: Term; lt: LType; v: Term; n: Cursor) =
+  let s = addr l.g.s
   var j = NoTerm
   let i = l.findChunk(p, a, lt.size, j)
   if i < 0:
-    l.vc(p, l.g.s.mkFalse(), "memory", "the routine owns the memory it writes", n)
-    p.done = true
+    l.stop(p, "the routine owns the memory it writes", n)
     return
   case p.heap[i].kind
   of ckCell:
     p.heap[i].val = v
   of ckArr:
-    l.vc(p, l.g.s.mkAnd(l.g.s.mkLe(l.g.s.mkInt(0), j), l.g.s.mkLt(j, p.heap[i].len)), "memory",
+    l.vc(p, s[].mkAnd(s[].mkLe(s[].mkInt(0), j), s[].mkLt(j, p.heap[i].len)), "memory",
          "the element written is within its array", n)
-    p.heap[i].val = l.g.s.mkApp("supd", @[p.heap[i].val, j, v], SSeq)
-  else:
-    l.vc(p, l.g.s.mkFalse(), "memory", "a write into memory nothing wrote yet is supported", n)
-    p.done = true
+    p.heap[i].val = s[].mkApp("supd", @[p.heap[i].val, j, v], SSeq)
+  of ckRaw:
+    # raw(b, k) cell(a) raw(a + size, len - k - size)
+    let r = p.heap[i]
+    let sz = s[].mkInt(lt.size)
+    l.vc(p, s[].mkLe(s[].mkAdd(j, sz), r.len), "memory", "the write is within the block", n)
+    var parts: seq[Chunk] = @[]
+    if s[].op(j) != TInt or s[][j].val != 0:
+      parts.add Chunk(kind: ckRaw, base: r.base, len: j)
+    parts.add Chunk(kind: ckCell, base: a, size: lt.size, val: v)
+    parts.add Chunk(kind: ckRaw, base: s[].mkAdd(a, sz), len: s[].mkSub(s[].mkSub(r.len, j), sz))
+    p.heap.delete i
+    for c in parts: p.heap.add c
+  of ckAlloc: discard
+
+proc chain(l: var Lg; p: Path; b: Term; elems: var Term; count, stop: var Term): seq[int] =
+  ## The initialized prefix of the block at `b`: an arr, then cells of 8
+  ## bytes, each right after the other. Its elements, their count and where
+  ## it stops.
+  let s = addr l.g.s
+  result = @[]
+  var pos = b
+  elems = s[].mkApp("snil.0", @[], SSeq)
+  count = s[].mkInt(0)
+  var first = true
+  while true:
+    var found = -1
+    for i, c in p.heap:
+      if c.base == pos and i notin result and
+          ((c.kind == ckArr and c.size == 8 and first) or (c.kind == ckCell and c.size == 8)):
+        found = i
+        break
+    if found < 0: break
+    let c = p.heap[found]
+    result.add found
+    if c.kind == ckArr:
+      elems = c.val
+      count = c.len
+      pos = s[].mkAdd(pos, s[].mkMul(c.len, s[].mkInt(8)))
+    else:
+      elems = s[].mkApp("sadd.0", @[elems, c.val], SSeq)
+      count = s[].mkAdd(count, s[].mkInt(1))
+      pos = s[].mkAdd(pos, s[].mkInt(8))
+    first = false
+  stop = pos
 
 # ---------------------------------------------------------------- expressions
 
 proc typeOf(l: Lg; p: Path; n: Cursor): Cursor =
   case n.kind
-  of Symbol:
+  of Symbol, SymbolDef:
     result = p.types.getOrDefault(n.symId)
     if result.cursorIsNil: failL "unknown local " & l.g.p.symName(n.symId), n
   of TagLit:
@@ -304,7 +443,7 @@ proc typeOf(l: Lg; p: Path; n: Cursor): Cursor =
     of "pat":
       let pt = l.typeOf(p, kid(n, 0))
       result = kid(pt, 0)
-    of "cast", "conv", "add", "sub", "mul", "div", "mod", "neg", "nil", "oconstr":
+    of "cast", "conv", "add", "sub", "mul", "div", "mod", "shr", "neg", "nil", "oconstr":
       result = kid(n, 0)
     of "par": result = l.typeOf(p, kid(n, 0))
     else: failL "cannot type " & tag(n), n
@@ -344,18 +483,63 @@ proc local(l: var Lg; p: var Path; s: SymId; n: Cursor): Value =
     p.done = true
   result = p.env.getOrDefault(s)
 
-proc arith(l: var Lg; p: var Path; n: Cursor; r: Term): Term =
-  let lt = l.layout(kid(n, 0))
-  let g = l.rangeGoal(r, lt)
-  if l.g.s.op(g) != TTrue:
-    l.vc(p, g, "overflow", "no overflow in " & tag(n), n)
-  result = r
+proc binop(l: var Lg; op: string; a, b: Term; wrapped: var bool): Term =
+  ## `a op b`; `wrapped` when the constants involved left int64, so the
+  ## term is meaningless.
+  let s = addr l.g.s
+  let before = s[].overflow
+  s[].overflow = false
+  case op
+  of "add": result = s[].mkAdd(a, b)
+  of "sub": result = s[].mkSub(a, b)
+  of "mul": result = s[].mkMul(a, b)
+  else: result = s[].mkNeg(a)
+  wrapped = s[].overflow
+  s[].overflow = before
 
+proc arith(l: var Lg; p: var Path; n: Cursor): Term =
+  ## `(op T a b)` with its obligation that the result fits `T`.
+  let lt = l.layout(kid(n, 0))
+  let a = l.ev(p, kid(n, 1))
+  let b = if tag(n) == "neg": a else: l.ev(p, kid(n, 2))
+  var wrapped = false
+  let r = l.binop(tag(n), a, b, wrapped)
+  if wrapped:
+    l.vc(p, l.g.s.mkFalse(), "overflow", "no overflow in " & tag(n), n)
+    result = l.fresh("r", SInt)
+  else:
+    let g = l.rangeGoal(r, lt)
+    if l.g.s.op(g) != TTrue:
+      l.vc(p, g, "overflow", "no overflow in " & tag(n), n)
+    result = r
+
+proc floorDiv(l: var Lg; p: var Path; x: Term; k: int64; n: Cursor): Term =
+  ## `x div k` for a constant `k > 0` and `x >= 0` (an obligation).
+  let s = addr l.g.s
+  l.vc(p, s[].mkLe(s[].mkInt(0), x), "overflow", "the operand of " & tag(n) & " is not negative", n)
+  result = l.fresh("q", SInt)
+  l.assume(p, s[].mkLe(s[].mkInt(0), result))
+  l.assume(p, s[].mkLe(s[].mkMul(s[].mkInt(k), result), x))
+  l.assume(p, s[].mkLe(x, s[].mkAdd(s[].mkMul(s[].mkInt(k), result), s[].mkInt(k - 1))))
+proc literal(l: var Lg; p: var Path; v: int64): Term =
+  ## A literal beyond `Big` is only known to be beyond it: `high(int)` and
+  ## friends would make proofs scale constants out of int64.
+  let s = addr l.g.s
+  if v >= -Big and v <= Big:
+    result = s[].mkInt(v)
+  else:
+    result = l.huge.getOrDefault(v, NoTerm)
+    if result == NoTerm:
+      result = l.fresh("huge", SInt)
+      l.huge[v] = result
+    l.assume(p, if v > 0: s[].mkLe(s[].mkInt(Big), result) else: s[].mkLe(result, s[].mkInt(-Big)))
 proc ev(l: var Lg; p: var Path; n: Cursor): Term =
   let s = addr l.g.s
   case n.kind
-  of IntLit: result = s[].mkInt(n.intVal)
-  of UIntLit: result = s[].mkInt(int64(n.uintVal))
+  of IntLit: result = l.literal(p, n.intVal)
+  of UIntLit:
+    if n.uintVal > uint64(high(int64)): failL "unsigned literal out of range", n
+    result = l.literal(p, int64(n.uintVal))
   of CharLit: result = s[].mkInt(int64(ord(n.charLit)))
   of Symbol:
     let v = l.local(p, n.symId, n)
@@ -369,6 +553,9 @@ proc ev(l: var Lg; p: var Path; n: Cursor): Term =
     of "false": result = s[].mkFalse()
     of "nil": result = s[].mkInt(0)
     of "sizeof": result = s[].mkInt(l.layout(kid(n, 0)).size)
+    of "ovf":
+      if p.ovf == NoTerm: failL "`ovf` without `keepovf`", n
+      result = p.ovf
     of "cast", "conv":
       # pointers are their addresses; numeric conversions keep the value,
       # and its range is the target's to check
@@ -377,10 +564,18 @@ proc ev(l: var Lg; p: var Path; n: Cursor): Term =
       if lt.bits > 0:
         let g = l.rangeGoal(result, lt)
         if s[].op(g) != TTrue: l.vc(p, g, "overflow", "the value fits its new type", n)
-    of "add": result = l.arith(p, n, s[].mkAdd(l.ev(p, kid(n, 1)), l.ev(p, kid(n, 2))))
-    of "sub": result = l.arith(p, n, s[].mkSub(l.ev(p, kid(n, 1)), l.ev(p, kid(n, 2))))
-    of "mul": result = l.arith(p, n, s[].mkMul(l.ev(p, kid(n, 1)), l.ev(p, kid(n, 2))))
-    of "neg": result = l.arith(p, n, s[].mkNeg(l.ev(p, kid(n, 1))))
+    of "add", "sub", "mul", "neg": result = l.arith(p, n)
+    of "div", "shr":
+      let x = l.ev(p, kid(n, 1))
+      let y = l.ev(p, kid(n, 2))
+      if s[].op(y) != TInt: failL "only " & tag(n) & " by a constant is supported", n
+      let k = s[][y].val
+      if tag(n) == "div":
+        if k <= 0: failL "only div by a positive constant is supported", n
+        result = l.floorDiv(p, x, k, n)
+      else:
+        if k < 0 or k > 62: failL "shift amount out of range", n
+        result = l.floorDiv(p, x, 1'i64 shl k, n)
     of "eq", "neq", "lt", "le":
       let a = l.ev(p, kid(n, 0))
       let b = l.ev(p, kid(n, 1))
@@ -438,37 +633,39 @@ proc evObj(l: var Lg; p: var Path; n: Cursor): Value =
 
 proc isObjType(l: Lg; t: Cursor): bool = t.kind == Symbol and l.layout(t).isObj
 
-proc assign(l: var Lg; p: var Path; lhs, rhs: Cursor) =
+proc setLocal(p: var Path; s: SymId; v: Value) =
+  p.env[s] = v
+  p.defined.incl s
+
+proc assignValue(l: var Lg; p: var Path; lhs: Cursor; v: Value) =
+  ## `lhs = v` for a value already computed.
   let t = l.typeOf(p, lhs)
   if l.isObjType(t):
-    let v = l.evObj(p, rhs)
-    if lhs.kind == Symbol:
-      p.env[lhs.symId] = v
-      p.defined.incl lhs.symId
+    if lhs.isSym:
+      p.setLocal(lhs.symId, v)
     else:
       let a = l.addrOf(p, lhs)
       for (f, off, ft) in l.layout(t).fields:
         l.store(p, l.g.s.mkAdd(a, l.g.s.mkInt(off)), l.layout(ft), v.fields.getOrDefault(f), lhs)
+  elif lhs.isSym:
+    p.setLocal(lhs.symId, v)
+  elif l.inMemory(p, lhs):
+    l.store(p, l.addrOf(p, lhs), l.layout(t), v.t, lhs)
+  elif lhs.isTag("dot") and kid(lhs, 0).kind == Symbol:
+    let s = kid(lhs, 0).symId
+    var o = l.local(p, s, lhs)
+    o.fields[l.g.p.symName(kid(lhs, 1).symId)] = v.t
+    p.env[s] = o
   else:
-    let v = l.ev(p, rhs)
-    if lhs.kind == Symbol:
-      p.env[lhs.symId] = Value(t: v)
-      p.defined.incl lhs.symId
-    elif l.inMemory(p, lhs):
-      l.store(p, l.addrOf(p, lhs), l.layout(t), v, lhs)
-    elif lhs.isTag("dot") and kid(lhs, 0).kind == Symbol:
-      let s = kid(lhs, 0).symId
-      var o = l.local(p, s, lhs)
-      o.fields[l.g.p.symName(kid(lhs, 1).symId)] = v
-      p.env[s] = o
-    else:
-      failL "unsupported assignment", lhs
+    failL "unsupported assignment", lhs
 
-proc exitPath(l: var Lg; p: var Path; res: Term; n: Cursor)
+proc evAny(l: var Lg; p: var Path; t, n: Cursor): Value =
+  if l.isObjType(t): l.evObj(p, n) else: Value(t: l.ev(p, n))
 
 proc unwindTo(p: var Path; lab: SymId): bool =
+  ## Labels are local to their routine: an inlined call is not left.
   result = false
-  while p.frames.len > 0:
+  while p.frames.len > 0 and not p.frames[^1].call:
     let ks = kids(p.frames[^1].list)
     for i in 0 ..< ks.len:
       if ks[i].isTag("lab") and kid(ks[i], 0).symId == lab:
@@ -476,10 +673,255 @@ proc unwindTo(p: var Path; lab: SymId): bool =
         return true
     discard p.frames.pop()
 
+proc exitPath(l: var Lg; p: var Path; res: Value; n: Cursor)
 proc run(l: var Lg; p: Path)
 
+proc returnFrom(l: var Lg; p: var Path; res: Value; n: Cursor) =
+  ## `ret`: back to the innermost inlined call, or out of the routine.
+  var i = p.frames.len - 1
+  while i >= 0 and not p.frames[i].call: dec i
+  if i < 0:
+    l.exitPath(p, res, n)
+    p.done = true
+  else:
+    let f = p.frames[i]
+    p.frames.setLen i
+    p.env = f.env
+    p.defined = f.defined
+    p.types = f.types
+    if not f.dest.cursorIsNil:
+      if res.t == NoTerm and res.fields.len == 0: failL "the call returns no value", n
+      l.assignValue(p, f.dest, res)
+
+proc sym(l: Lg; f: Cursor): string =
+  if f.kind == Symbol: l.g.p.symName(f.symId) else: ""
+
+proc newBlock(l: var Lg; p: var Path; size: Term): Term =
+  ## The success case of the allocator: a new block of at least `size` bytes.
+  let s = addr l.g.s
+  result = l.fresh("blk", SInt)
+  let c = l.fresh("bytes", SInt)
+  l.assume(p, s[].mkLt(s[].mkInt(0), result))
+  l.assume(p, s[].mkLe(size, c))
+  l.assume(p, s[].mkLe(s[].mkInt(0), c))
+  l.assume(p, s[].mkLe(c, s[].mkInt(MaxBlock)))
+  p.heap.add Chunk(kind: ckAlloc, base: result, len: c)
+  p.heap.add Chunk(kind: ckRaw, base: result, len: c)
+
+proc isSystem(l: Lg; f: Cursor): bool =
+  result = f.kind == Symbol and moduleOfName(l.g.p.symName(f.symId)) == l.sysSuffix
+
+proc call(l: var Lg; p: var Path; n: Cursor; dest: Cursor) =
+  ## `dest = n` or the statement `n`, `n` a call.
+  let s = addr l.g.s
+  let k = kids(n)
+  let f = k[0]
+  let name = if f.kind == Symbol: l.g.p.baseName(f.symId) else: ""
+  let sysCall = l.isSystem(f)
+  var args: seq[Term] = @[]
+  if sysCall and name in ["alloc", "realloc", "dealloc", "allocatedSize", "oomHandler"]:
+    for i in 1 ..< k.len: args.add l.ev(p, k[i])
+    if p.done: return
+  if sysCall and name == "panic":
+    p.done = true   # the program stops
+  elif sysCall and name == "oomHandler":
+    discard
+  elif sysCall and name == "allocatedSize":
+    let i = allocAt(p, args[0])
+    if i < 0: l.stop(p, "`allocatedSize` of a block the routine owns", n)
+    elif not dest.cursorIsNil: l.assignValue(p, dest, Value(t: p.heap[i].len))
+  elif sysCall and name == "dealloc":
+    let i = allocAt(p, args[0])
+    if i < 0:
+      l.stop(p, "`dealloc` of a block the routine owns", n)
+    else:
+      var rest: seq[Chunk] = @[]
+      for c in p.heap:
+        if not l.inBlock(c, args[0]): rest.add c
+      p.heap = rest
+  elif sysCall and name == "alloc":
+    l.vc(p, s[].mkLe(s[].mkInt(0), args[0]), "memory", "the size to allocate is not negative", n)
+    var q = p
+    if not dest.cursorIsNil: l.assignValue(q, dest, Value(t: s[].mkInt(0)))
+    l.run(q)
+    let b = l.newBlock(p, args[0])
+    if not dest.cursorIsNil: l.assignValue(p, dest, Value(t: b))
+  elif sysCall and name == "realloc":
+    let old = args[0]
+    let size = args[1]
+    l.vc(p, s[].mkLe(s[].mkInt(0), size), "memory", "the size to allocate is not negative", n)
+    # `p = nil`: like `alloc`
+    var z = p
+    l.assume(z, s[].mkEq(old, s[].mkInt(0)))
+    var zf = z
+    if not dest.cursorIsNil: l.assignValue(zf, dest, Value(t: s[].mkInt(0)))
+    l.run(zf)
+    let zb = l.newBlock(z, size)
+    if not dest.cursorIsNil: l.assignValue(z, dest, Value(t: zb))
+    l.run(z)
+    # a block the routine owns
+    l.assume(p, s[].mkNot(s[].mkEq(old, s[].mkInt(0))))
+    let ia = allocAt(p, old)
+    if ia < 0:
+      l.stop(p, "`realloc` of a block the routine owns", n)
+      return
+    var fl = p   # refused: the block stays as it is
+    if not dest.cursorIsNil: l.assignValue(fl, dest, Value(t: s[].mkInt(0)))
+    l.run(fl)
+    var elems = NoTerm
+    var count = NoTerm
+    var stop = NoTerm
+    let pre = l.chain(p, old, elems, count, stop)
+    var beyond = false
+    for i, c in p.heap:
+      if l.inBlock(c, old) and c.kind in {ckCell, ckArr} and i notin pre: beyond = true
+    if beyond:
+      l.stop(p, "`realloc` of a block that is initialized beyond its prefix", n)
+      return
+    let used = s[].mkSub(stop, old)
+    l.vc(p, s[].mkLe(used, size), "memory", "`realloc` keeps the initialized prefix", n)
+    var rest: seq[Chunk] = @[]
+    for c in p.heap:
+      if not l.inBlock(c, old): rest.add c
+    p.heap = rest
+    let b = l.newBlock(p, size)
+    let raw = p.heap.pop()
+    let blkLen = raw.len
+    if s[].op(count) != TInt or s[][count].val != 0:
+      p.heap.add Chunk(kind: ckArr, base: b, size: 8, val: elems, len: count)
+      l.assume(p, s[].mkEq(s[].mkApp("slen", @[elems], SInt), count))
+    p.heap.add Chunk(kind: ckRaw, base: s[].mkAdd(b, used), len: s[].mkSub(blkLen, used))
+    if not dest.cursorIsNil: l.assignValue(p, dest, Value(t: b))
+  else:
+    let decl = if f.kind == Symbol: l.findProc(f.symId) else: default(Cursor)
+    if decl.cursorIsNil:
+      l.stop(p, "the callee `" & l.sym(f) & "` is known", n)
+      return
+    var depth = 0
+    for fr in p.frames:
+      if fr.call: inc depth
+    if depth >= MaxInline: failL "calls nested too deeply", n
+    let dk = kids(decl)
+    let params = kids(dk[1])
+    if params.len != k.len - 1: failL "wrong number of arguments", n
+    var vals: seq[Value] = @[]
+    for i in 0 ..< params.len:
+      vals.add l.evAny(p, kids(params[i])[2], k[i + 1])
+    if p.done: return
+    p.frames.add Frame(call: true, dest: dest, env: p.env, defined: p.defined, types: p.types)
+    p.env = initTable[SymId, Value]()
+    p.defined = initHashSet[SymId]()
+    p.types = initTable[SymId, Cursor]()
+    for i in 0 ..< params.len:
+      let ps = kids(params[i])[0].symId
+      p.types[ps] = kids(params[i])[2]
+      p.setLocal(ps, vals[i])
+    p.frames.add Frame(list: dk[4], idx: 0)
+
+proc keepovf(l: var Lg; p: var Path; n: Cursor) =
+  ## `(keepovf (op T a b) dest)` stores the result and sets the overflow
+  ## flag when it does not fit `T`. Three paths with a constant flag cover
+  ## that: the result within `Big` (clear, exact), beyond it and overflowed
+  ## (set, `dest` arbitrary), beyond it and still fitting 64 bits (clear,
+  ## exact).
+  let s = addr l.g.s
+  let e = kid(n, 0)
+  let lt = l.layout(kid(e, 0))
+  if tag(e) notin ["add", "sub", "mul"]: failL "unsupported keepovf operation " & tag(e), e
+  let a = l.ev(p, kid(e, 1))
+  let b = l.ev(p, kid(e, 2))
+  if p.done: return
+  var wrapped = false
+  let r = l.binop(tag(e), a, b, wrapped)
+  var over = p
+  over.ovf = s[].mkTrue()
+  let v = l.fresh("r", SInt)
+  if lt.bits < 64: l.assume(over, l.rangeGoal(v, lt))
+  l.assignValue(over, kid(n, 1), Value(t: v))
+  if wrapped:
+    # the result does not even fit int64
+    p = over
+  else:
+    let fits = l.rangeGoal(r, lt)
+    l.assume(over, s[].mkNot(fits))
+    var big = p
+    l.assume(big, s[].mkNot(fits))
+    big.ovf = s[].mkFalse()
+    l.assignValue(big, kid(n, 1), Value(t: r))
+    l.run(over)
+    l.run(big)
+    l.assume(p, fits)
+    p.ovf = s[].mkFalse()
+    l.assignValue(p, kid(n, 1), Value(t: r))
+
+proc assigned(l: Lg; n: Cursor; acc: var seq[SymId]): bool =
+  ## The locals a loop body assigns; false when it does more than that:
+  ## writes memory, calls, leaves.
+  result = true
+  case tag(n)
+  of "stmts", "scope":
+    for x in kids(n):
+      if not l.assigned(x, acc): return false
+  of "ite":
+    if not l.assigned(kid(n, 1), acc): return false
+    if not kid(n, 2).isDot and not l.assigned(kid(n, 2), acc): return false
+  of "asgn":
+    if kid(n, 0).kind != Symbol or kid(n, 1).isTag("call"): return false
+    acc.add kid(n, 0).symId
+  of "var":
+    if kids(n).len > 3 and kid(n, 3).isTag("call"): return false
+  of "continue", "lab", "discard": discard
+  else: result = false
+
+proc steps(l: Lg; n: Cursor; x: SymId; dir: var int) =
+  ## The direction every assignment to `x` in `n` moves it: 1 for
+  ## `x = x + k` only, -1 for `x = x - k` only (`k` a positive literal), 0
+  ## otherwise.
+  case tag(n)
+  of "stmts", "scope":
+    for y in kids(n): l.steps(y, x, dir)
+  of "ite":
+    l.steps(kid(n, 1), x, dir)
+    if not kid(n, 2).isDot: l.steps(kid(n, 2), x, dir)
+  of "asgn":
+    if kid(n, 0).kind == Symbol and kid(n, 0).symId == x:
+      let r = kid(n, 1)
+      var d = 0
+      if (r.isTag("add") or r.isTag("sub")) and kid(r, 1).kind == Symbol and
+          kid(r, 1).symId == x and kid(r, 2).kind == IntLit and kid(r, 2).intVal > 0:
+        d = if r.isTag("add"): 1 else: -1
+      if dir == 2: dir = d
+      elif dir != d: dir = 0
+  else: discard
+
+proc loop(l: var Lg; p: var Path; c: Cursor; body: Cursor; n: Cursor) =
+  ## `ite C (loop (BODY (continue C)))` on the path where `C` held.
+  let s = addr l.g.s
+  var acc: seq[SymId] = @[]
+  if not l.assigned(body, acc):
+    l.stop(p, "a loop without an invariant only computes locals", n)
+    return
+  for x in acc:
+    if x in p.defined:
+      let t = p.types.getOrDefault(x)
+      let lt = l.layout(t)
+      let old = p.env.getOrDefault(x).t
+      let v = l.fresh(l.g.p.baseName(x), if lt.isBool: SBool else: SInt)
+      if lt.bits > 0 and lt.bits < 64: l.assume(p, l.rangeGoal(v, lt))
+      # a counter keeps its direction: an invariant without a fixpoint
+      var dir = 2
+      l.steps(body, x, dir)
+      if old != NoTerm and dir == 1: l.assume(p, l.g.s.mkLe(old, v))
+      elif old != NoTerm and dir == -1: l.assume(p, l.g.s.mkLe(v, old))
+      p.setLocal(x, Value(t: v))
+  var b = p
+  l.assume(b, l.ev(b, c))
+  b.loopBody = true
+  b.frames = @[Frame(list: body, idx: 0)]
+  l.run(b)
+  l.assume(p, s[].mkNot(l.ev(p, c)))
 proc exec(l: var Lg; p: var Path; n: Cursor) =
-  ## One statement; forks go onto the work list through `run`.
+  ## One statement; forks run through `run`.
   case tag(n)
   of "stmts", "scope":
     p.frames.add Frame(list: n, idx: 0)
@@ -487,38 +929,59 @@ proc exec(l: var Lg; p: var Path; n: Cursor) =
     let k = kids(n)
     let s = k[0].symId
     p.types[s] = k[2]
-    if k.len > 3 and not k[3].isDot:
-      l.assign(p, k[0], k[3])
-    elif l.isObjType(k[2]):
-      p.env[s] = Value(t: NoTerm)
+    p.defined.excl s
+    if k.len > 3 and k[3].isTag("call"):
+      l.call(p, k[3], k[0])
+    elif k.len > 3 and not k[3].isDot:
+      l.assignValue(p, k[0], l.evAny(p, k[2], k[3]))
   of "asgn":
-    l.assign(p, kid(n, 0), kid(n, 1))
+    if kid(n, 1).isTag("call"):
+      l.call(p, kid(n, 1), kid(n, 0))
+    else:
+      l.assignValue(p, kid(n, 0), l.evAny(p, l.typeOf(p, kid(n, 0)), kid(n, 1)))
+  of "call":
+    l.call(p, n, default(Cursor))
+  of "keepovf":
+    l.keepovf(p, n)
   of "discard":
     discard l.ev(p, kid(n, 0))
   of "lab":
     discard
   of "jmp":
     if not p.unwindTo(kid(n, 0).symId): failL "jump to a label not in scope", n
+  of "continue":
+    if not p.loopBody: failL "`continue` outside of a loop", n
+    p.done = true
   of "ite":
     let c = l.ev(p, kid(n, 0))
+    if p.done: return
+    if l.g.s.op(c) == TFalse:
+      # decided: only the else branch exists
+      if not kid(n, 2).isDot: p.frames.add Frame(list: kid(n, 2), idx: 0)
+      return
     var q = p
-    q.hyps.add l.g.s.mkNot(c)
+    l.assume(q, l.g.s.mkNot(c))
     if not kid(n, 2).isDot: q.frames.add Frame(list: kid(n, 2), idx: 0)
-    p.hyps.add c
-    p.frames.add Frame(list: kid(n, 1), idx: 0)
-    if not q.done: l.run(q)
+    l.assume(p, c)
+    let th = kids(kid(n, 1))
+    if th.len == 1 and th[0].isTag("loop"):
+      let body = kid(th[0], 0)
+      let bk = kids(body)
+      if not (bk.len > 0 and bk[^1].isTag("continue") and eqTree(kid(bk[^1], 0), kid(n, 0))):
+        failL "unsupported loop", th[0]
+      l.loop(p, kid(n, 0), body, th[0])
+    else:
+      p.frames.add Frame(list: kid(n, 1), idx: 0)
+    if l.g.s.op(c) != TTrue: l.run(q)
+  of "loop":
+    failL "unsupported loop", n
   of "ret":
     let v = kid(n, 0)
-    let r = if v.isDot: NoTerm else: l.ev(p, v)
-    l.exitPath(p, r, n)
-    p.done = true
-  of "call":
-    let f = kid(n, 0)
-    if f.kind == Symbol and l.g.p.baseName(f.symId) == "panic":
-      p.done = true   # the program stops
-    else:
-      l.vc(p, l.g.s.mkFalse(), "call", "a call has a contract", n)
-      p.done = true
+    var r = Value(t: NoTerm)
+    if not v.isDot:
+      r = if v.kind == Symbol and l.isObjType(p.types.getOrDefault(v.symId)): l.local(p, v.symId, v)
+          else: Value(t: l.ev(p, v))
+    if not p.done: l.returnFrom(p, r, n)
   else:
     failL "unsupported statement " & tag(n), n
 
@@ -526,9 +989,14 @@ proc run(l: var Lg; p: Path) =
   var p = p
   while not p.done:
     if p.frames.len == 0:
-      l.exitPath(p, NoTerm, default(Cursor))
+      if p.loopBody: failL "a loop body without `continue`", default(Cursor)
+      l.exitPath(p, Value(t: NoTerm), default(Cursor))
       return
     let f = p.frames[^1]
+    if f.call:
+      # the callee ends without `ret`
+      l.returnFrom(p, Value(t: NoTerm), default(Cursor))
+      continue
     let ks = kids(f.list)
     if f.idx >= ks.len:
       discard p.frames.pop()
@@ -543,7 +1011,7 @@ proc specScope(l: Lg): Scope =
   result = Scope()
   for i, k in l.cur.kinds:
     result.bound["p" & $i & ".0"] = SInt
-    if k in {pkSeqVal, pkSeqRef}:
+    if k in {pkSeqVal, pkSeqRef, pkSeqOwn}:
       result.bound["xs" & $i & ".0"] = SSeq
       result.bound["ys" & $i & ".0"] = SSeq
       result.bound["len" & $i & ".0"] = SInt
@@ -556,23 +1024,20 @@ proc unfold(l: var Lg; p: Path; v: Value; xs: Term): seq[Path] =
   let ln = v.fields.getOrDefault("len.0")
   let d = v.fields.getOrDefault("data.0")
   var a = p
-  a.hyps.add s[].mkEq(s[].mkApp("slen", @[xs], SInt), ln)
+  l.assume(a, s[].mkEq(s[].mkApp("slen", @[xs], SInt), ln))
   var b = a
-  a.hyps.add s[].mkEq(d, s[].mkInt(0))
-  a.hyps.add s[].mkEq(ln, s[].mkInt(0))
-  a.hyps.add s[].mkEq(xs, s[].mkApp("snil.0", @[], SSeq))
-  let c = l.fresh("cap", SInt)
+  l.assume(a, s[].mkEq(d, s[].mkInt(0)))
+  l.assume(a, s[].mkEq(ln, s[].mkInt(0)))
+  l.assume(a, s[].mkEq(xs, s[].mkApp("snil.0", @[], SSeq)))
   let bytes = l.fresh("bytes", SInt)
-  b.hyps.add s[].mkLt(s[].mkInt(0), d)
-  b.hyps.add s[].mkLe(s[].mkInt(0), ln)
-  b.hyps.add s[].mkLe(ln, c)
-  b.hyps.add s[].mkLe(s[].mkMul(c, s[].mkInt(8)), bytes)
-  b.hyps.add s[].mkLt(bytes, s[].mkAdd(s[].mkMul(c, s[].mkInt(8)), s[].mkInt(8)))
-  b.hyps.add s[].mkEq(s[].mkApp("allocatedSize.0", @[d], SInt), bytes)
+  let used = s[].mkMul(ln, s[].mkInt(8))
+  l.assume(b, s[].mkLt(s[].mkInt(0), d))
+  l.assume(b, s[].mkLe(s[].mkInt(0), ln))
+  l.assume(b, s[].mkLe(used, bytes))
+  l.assume(b, s[].mkLe(bytes, s[].mkInt(MaxBlock)))
   b.heap.add Chunk(kind: ckAlloc, base: d, len: bytes)
   b.heap.add Chunk(kind: ckArr, base: d, size: 8, val: xs, len: ln)
-  b.heap.add Chunk(kind: ckUArr, base: s[].mkAdd(d, s[].mkMul(ln, s[].mkInt(8))), size: 8,
-                   len: s[].mkSub(c, ln))
+  b.heap.add Chunk(kind: ckRaw, base: s[].mkAdd(d, used), len: s[].mkSub(bytes, used))
   result = @[a, b]
 
 proc fold(l: var Lg; p: var Path; v: Value; n: Cursor): Term =
@@ -581,40 +1046,37 @@ proc fold(l: var Lg; p: var Path; v: Value; n: Cursor): Term =
   let s = addr l.g.s
   let ln = v.fields.getOrDefault("len.0")
   let d = v.fields.getOrDefault("data.0")
-  var ia = -1
-  for i, c in p.heap:
-    if c.kind == ckAlloc and c.base == d: ia = i
+  let ia = allocAt(p, d)
   if ia < 0:
     l.vc(p, s[].mkAnd(s[].mkEq(d, s[].mkInt(0)), s[].mkEq(ln, s[].mkInt(0))), "fold",
          "a seq without a buffer is empty", n)
-    result = s[].mkApp("snil.0", @[], SSeq)
-    p.hyps.add s[].mkEq(s[].mkApp("slen", @[result], SInt), s[].mkInt(0))
-    return
-  result = l.fresh("ys", SSeq)
+    return s[].mkApp("snil.0", @[], SSeq)
   let bytes = p.heap[ia].len
-  var iarr = -1
-  var iu = -1
-  let tail = s[].mkAdd(d, s[].mkMul(ln, s[].mkInt(8)))
+  var elems = NoTerm
+  var count = NoTerm
+  var stop = NoTerm
+  let pre = l.chain(p, d, elems, count, stop)
+  var it = -1
   for i, c in p.heap:
-    if c.kind == ckArr and c.base == d and c.size == 8: iarr = i
-    elif c.kind == ckUArr and c.base == tail and c.size == 8: iu = i
-  if iarr < 0 or iu < 0:
-    l.vc(p, s[].mkFalse(), "fold", "the buffer holds the seq's elements and its free capacity", n)
-    return
-  let arr = p.heap[iarr]
-  let ua = p.heap[iu]
-  let cap = s[].mkAdd(arr.len, ua.len)
-  l.vc(p, s[].mkAnd(@[s[].mkEq(arr.len, ln), s[].mkLt(s[].mkInt(0), d), s[].mkLe(s[].mkInt(0), ln),
-                      s[].mkLe(ln, cap), s[].mkLe(s[].mkMul(cap, s[].mkInt(8)), bytes),
-                      s[].mkLt(bytes, s[].mkAdd(s[].mkMul(cap, s[].mkInt(8)), s[].mkInt(8)))]),
-       "fold", "the buffer holds the seq's elements and its free capacity", n)
-  p.hyps.add s[].mkEq(result, arr.val)
+    if c.kind == ckRaw and c.base == stop: it = i
+  if it < 0:
+    l.vc(p, s[].mkEq(s[].mkSub(stop, d), bytes), "fold",
+         "the buffer holds the seq's elements and its free capacity", n)
+  else:
+    let tail = p.heap[it]
+    l.vc(p, s[].mkAnd(s[].mkEq(s[].mkAdd(tail.base, tail.len), s[].mkAdd(d, bytes)),
+                      s[].mkLe(s[].mkInt(0), tail.len)),
+         "fold", "the buffer holds the seq's elements and its free capacity", n)
+  l.vc(p, s[].mkAnd(@[s[].mkEq(count, ln), s[].mkEq(s[].mkApp("slen", @[elems], SInt), ln),
+                      s[].mkLt(s[].mkInt(0), d)]),
+       "fold", "the seq's length is the number of its elements", n)
+  result = elems
   var rest: seq[Chunk] = @[]
   for i, c in p.heap:
-    if i notin [ia, iarr, iu]: rest.add c
+    if i != ia and i != it and i notin pre: rest.add c
   p.heap = rest
 
-proc exitPath(l: var Lg; p: var Path; res: Term; n: Cursor) =
+proc exitPath(l: var Lg; p: var Path; res: Value; n: Cursor) =
   ## Fold the representations back, check that nothing leaked and that the
   ## postcondition holds.
   let s = addr l.g.s
@@ -626,8 +1088,10 @@ proc exitPath(l: var Lg; p: var Path; res: Term; n: Cursor) =
     of pkSeqRef:
       v.fields["len.0"] = l.load(p, sp.p, LType(size: 8, bits: 64), n)
       v.fields["data.0"] = l.load(p, s[].mkAdd(sp.p, s[].mkInt(8)), LType(size: 8), n)
-    else:
+    of pkSeqVal:
       v = p.env.getOrDefault(sp.sym)
+    else: continue
+    if p.done: return
     m["ys" & $sp.idx & ".0"] = l.fold(p, v, n)
   for sp in sps:
     if sp.kind == pkSeqRef:
@@ -639,8 +1103,8 @@ proc exitPath(l: var Lg; p: var Path; res: Term; n: Cursor) =
       p.heap = rest
   if p.heap.len > 0:
     l.vc(p, s[].mkFalse(), "leak", "the routine gives back or frees all the memory it owns", n)
-  if res != NoTerm: m["result.0"] = res
-  elif l.resultUsed: l.vc(p, s[].mkFalse(), "ensures", "the routine returns a value", n)
+  if res.t != NoTerm: m["result.0"] = res.t
+  elif l.resultUsed: failL "only scalar results are supported", n
   if not l.cur.ensures.cursorIsNil:
     let goal = s[].subst(s[].parseTerm(l.cur.ensures, l.specScope), m)
     l.vc(p, goal, "ensures", "the contract of `" & l.cur.name & "` holds", n)
@@ -650,6 +1114,10 @@ proc paramKind(l: Lg; t: Cursor): ParamKind =
   elif l.isSeqType(t): pkSeqVal
   elif t.isTag("i") and kid(t, 0).intVal == 64: pkInt
   else: pkOther   # matches no contract
+
+proc matches(want, have: ParamKind): bool =
+  ## A destructor takes its `seq` by value, as `len` does.
+  want == have or (want == pkSeqOwn and have == pkSeqVal)
 
 proc verify(l: var Lg; decl: Cursor; c: Contract) =
   ## `(proc :name (params (param :x pragmas T)*) Ret pragmas body)`
@@ -662,9 +1130,10 @@ proc verify(l: var Lg; decl: Cursor; c: Contract) =
   l.names = initTable[string, int]()
   l.seqParams = @[]
   l.binding = initTable[string, Term]()
+  l.huge = initTable[int64, Term]()
   l.resultUsed = not (k[2].isDot or k[2].isTag("void"))
   l.resultSort = SInt
-  var p = Path()
+  var p = Path(ovf: NoTerm)
   var paths: seq[Path] = @[]
   var i = 0
   for prm in kids(k[1]):
@@ -672,20 +1141,19 @@ proc verify(l: var Lg; decl: Cursor; c: Contract) =
     let sym = pk[0].symId
     let t = pk[2]
     p.types[sym] = t
-    p.defined.incl sym
     let base = l.g.p.baseName(sym)
     case c.kinds[i]
     of pkInt, pkOther:
       let x = l.fresh(base, SInt)
       let lt = l.layout(t)
-      if lt.bits < 64: p.hyps.add l.rangeGoal(x, lt)  # exact below 64 bits
-      p.env[sym] = Value(t: x)
+      if lt.bits < 64: l.assume(p, l.rangeGoal(x, lt))  # exact below 64 bits
+      p.setLocal(sym, Value(t: x))
       l.binding["p" & $i & ".0"] = x
     of pkSeqRef:
       # a `var`/constref seq: the object at an address the routine owns
       let a = l.fresh(base, SInt)
-      p.hyps.add s[].mkLt(s[].mkInt(0), a)
-      p.env[sym] = Value(t: a)
+      l.assume(p, s[].mkLt(s[].mkInt(0), a))
+      p.setLocal(sym, Value(t: a))
       let ln = l.fresh("len", SInt)
       let d = l.fresh("data", SInt)
       p.heap.add Chunk(kind: ckCell, base: a, size: 8, val: ln)
@@ -696,15 +1164,15 @@ proc verify(l: var Lg; decl: Cursor; c: Contract) =
       l.binding["xs" & $i & ".0"] = xs
       l.binding["len" & $i & ".0"] = ln
       l.binding["data" & $i & ".0"] = d
-    of pkSeqVal:
+    of pkSeqVal, pkSeqOwn:
       let ln = l.fresh("len", SInt)
       let d = l.fresh("data", SInt)
       var v = Value(t: NoTerm)
       v.fields["len.0"] = ln
       v.fields["data.0"] = d
-      p.env[sym] = v
+      p.setLocal(sym, v)
       let xs = l.fresh("xs", SSeq)
-      l.seqParams.add SeqParam(idx: i, kind: pkSeqVal, sym: sym, xs: xs)
+      l.seqParams.add SeqParam(idx: i, kind: c.kinds[i], sym: sym, xs: xs)
       l.binding["p" & $i & ".0"] = s[].mkInt(0)
       l.binding["xs" & $i & ".0"] = xs
       l.binding["len" & $i & ".0"] = ln
@@ -715,14 +1183,27 @@ proc verify(l: var Lg; decl: Cursor; c: Contract) =
   for sp in sps:
     var next: seq[Path] = @[]
     for q in paths:
-      let v = if sp.kind == pkSeqVal: q.env.getOrDefault(sp.sym)
-              else: Value(t: NoTerm, fields: toTable({"len.0": l.binding.getOrDefault("len" & $sp.idx & ".0"),
-                                                       "data.0": l.binding.getOrDefault("data" & $sp.idx & ".0")}))
-      for r in l.unfold(q, v, sp.xs): next.add r
+      var v = Value(t: NoTerm)
+      v.fields["len.0"] = l.binding.getOrDefault("len" & $sp.idx & ".0")
+      v.fields["data.0"] = l.binding.getOrDefault("data" & $sp.idx & ".0")
+      var rs = l.unfold(q, v, sp.xs)
+      # the empty case: `len` and `data` are 0, as constants, so that what
+      # is computed from them has constant offsets
+      let zero = l.g.s.mkInt(0)
+      if sp.kind == pkSeqRef:
+        for c in rs[0].heap.mitems:
+          if c.kind == ckCell and (c.base == sp.p or c.base == l.g.s.mkAdd(sp.p, l.g.s.mkInt(8))):
+            c.val = zero
+      else:
+        var z = Value(t: NoTerm)
+        z.fields["len.0"] = zero
+        z.fields["data.0"] = zero
+        rs[0].env[sp.sym] = z
+      for r in rs: next.add r
     paths = next
   if not c.requires.cursorIsNil:
     let pre = s[].subst(s[].parseTerm(c.requires, l.specScope), l.binding)
-    for q in paths.mitems: q.hyps.add pre
+    for q in paths.mitems: l.assume(q, pre)
   for q in paths.mitems:
     q.frames.add Frame(list: k[4], idx: 0)
     l.run(q)
@@ -741,7 +1222,9 @@ proc loadSpec(l: var Lg) =
             c.kinds.add(case t
                         of "seqval": pkSeqVal
                         of "seqref": pkSeqRef
-                        else: pkInt)
+                        of "seqown": pkSeqOwn
+                        of "int": pkInt
+                        else: fatal "unknown parameter kind in the seq spec: " & t)
         elif x.isTag("requires"): c.requires = kid(x, 0)
         elif x.isTag("ensures"): c.ensures = kid(x, 0)
       l.contracts.add c
@@ -751,25 +1234,34 @@ proc generateLeng*(file: string; checked: var seq[string]): Gen =
   ## contract in the spec.
   var l = Lg(g: Gen(p: Program(pool: newPool(), tags: newTagPool())))
   l.g.s.loadPrelude(l.g.th, PreludeText)
-  l.g.s.fns["allocatedSize.0"] = FnSig(args: @[SInt], res: SInt)
-  l.g.s.fns["snil.0"] = FnSig(res: SSeq)   # the empty sequence
+  l.dir = parentDir(file)
+  if l.dir.len == 0: l.dir = "."
+  var name = extractFilename(file)
+  if name.endsWith(".c.nif"): name.setLen name.len - ".c.nif".len
   let root = l.g.p.loadFile(file)
+  l.loaded.incl name
+  l.index(root, name)
   l.loadSpec()
+  # the allocator is trusted only as `std/system`'s: the main module's
+  # `.s.nif`, two levels up, says which module that is
+  let sfile = parentDir(parentDir(l.dir)) / (name & ".s.nif")
+  if not fileExists(sfile): fatal "leng: cannot find " & sfile & " to know `std/system`"
+  l.sysSuffix = openProgram(sfile, @[]).systemSuffix
+  if l.sysSuffix.len == 0: fatal "leng: " & sfile & " does not import `std/system`"
+  var mine: seq[Cursor] = @[]
   for d in kids(root):
-    if d.isTag("type"): l.types[l.g.p.symName(kid(d, 0).symId)] = d
-  # instances keep their type declarations next to their first user
-  proc collect(l: var Lg; n: Cursor) =
-    for d in kids(n):
-      if d.isTag("type"): l.types[l.g.p.symName(kid(d, 0).symId)] = d
-  collect(l, root)
-  for d in kids(root):
-    if d.isTag("proc") and kids(d).len == 5 and kids(d)[4].isTag("stmts"):
-      let name = l.g.p.baseName(kid(d, 0).symId)
-      var kinds: seq[ParamKind] = @[]
-      for prm in kids(kid(d, 1)): kinds.add l.paramKind(kids(prm)[2])
-      let cs = l.contracts
-      for c in cs:
-        if c.name == name and c.kinds == kinds:
+    if d.isTag("proc") and kids(d).len == 5 and kids(d)[4].isTag("stmts"): mine.add d
+  for d in mine:
+    let rname = l.g.p.baseName(kid(d, 0).symId)
+    var kinds: seq[ParamKind] = @[]
+    for prm in kids(kid(d, 1)): kinds.add l.paramKind(kids(prm)[2])
+    let cs = l.contracts
+    for c in cs:
+      if c.name == rname and c.kinds.len == kinds.len:
+        var ok = true
+        for j in 0 ..< kinds.len:
+          if not matches(c.kinds[j], kinds[j]): ok = false
+        if ok:
           l.verify(d, c)
           break
   checked = l.checked

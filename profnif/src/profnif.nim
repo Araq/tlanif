@@ -50,6 +50,7 @@ proc main() =
   else:
     g = initGen(input, paths, srcDirs)
     g.generate()
+  if g.s.overflow: quit "Error: profnif: constant arithmetic overflowed while generating the obligations"
   g.writeVcFile(outBase & ".vc.nif", input)
   var e = initEngine(g.th)
   var cert = "(.nif27)\n(cert (about " & nifStr(input) & ")\n"

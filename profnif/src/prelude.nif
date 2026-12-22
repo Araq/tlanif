@@ -3,6 +3,8 @@
  (decl sortedRange.0 (params (seqof (zint)) (zint) (zint)) (bool))
  (decl leRanges.0 (params (seqof (zint)) (zint) (zint) (zint) (zint)) (bool))
  (decl swapped.0 (params (seqof (zint)) (zint) (zint)) (seqof (zint)))
+ (decl snil.0 (params) (seqof (zint)))
+ (decl sadd.0 (params (seqof (zint)) (zint)) (seqof (zint)))
  (alias "Nimony.SortedRange" sortedRange.0)
  (alias "Nimony.LeRanges" leRanges.0)
  (alias "Nimony.Perm" perm)
@@ -25,6 +27,23 @@
      (eq (zint) (sat (supd s.0 i.0 v.0) j.0) v.0))
     (implies (not (and (eq (zint) i.0 j.0) (le (zint) 0 i.0) (lt (zint) i.0 (slen s.0))))
      (eq (zint) (sat (supd s.0 i.0 v.0) j.0) (sat s.0 j.0))))))
+
+ (axiom :len_nil.0
+  (eq (zint) (slen (app snil.0)) 0))
+
+ (axiom :len_add.0
+  (forall (binder :s.0 (seqof (zint))) (binder :v.0 (zint))
+   (trigger (app sadd.0 s.0 v.0))
+   (eq (zint) (slen (app sadd.0 s.0 v.0)) (add (zint) (slen s.0) 1))))
+
+ (axiom :get_add.0
+  (forall (binder :s.0 (seqof (zint))) (binder :v.0 (zint)) (binder :i.0 (zint))
+   (trigger (sat (app sadd.0 s.0 v.0) i.0))
+   (and
+    (implies (and (le (zint) 0 i.0) (lt (zint) i.0 (slen s.0)))
+     (eq (zint) (sat (app sadd.0 s.0 v.0) i.0) (sat s.0 i.0)))
+    (implies (eq (zint) i.0 (slen s.0))
+     (eq (zint) (sat (app sadd.0 s.0 v.0) i.0) v.0)))))
 
  (axiom :sorted_elim.0
   (forall (binder :s.0 (seqof (zint))) (binder :lo.0 (zint)) (binder :hi.0 (zint))
