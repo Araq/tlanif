@@ -39,6 +39,7 @@ type
     symmetry: bool
     memoLimit: int         ## -1 = keep the loader default
     path: string
+    checks: seq[string]    ## definitions to check instead of (check ...)
     chunks: seq[Chunk]
 
   WorkerArg = tuple[pool: ptr WorkerPool, idx: int]
@@ -105,6 +106,7 @@ proc workerLoop(arg: WorkerArg) {.thread.} =
           let m = loadModuleFile(p.path)
           if p.memoLimit >= 0:
             m.memoLimit = p.memoLimit
+          selectChecks(m, p.checks)
           if p.symmetry:
             perms = buildPerms(m.modelGroups)
           useSym = p.symmetry and perms.len > 1
@@ -135,12 +137,14 @@ proc runLevel(p: ptr WorkerPool) =
   release p.lock
 
 proc pexplore*(path: string; maxStates = 100_000; symmetry = false;
-               jobs = 2; memoLimit = -1): CheckResult =
+               jobs = 2; memoLimit = -1;
+               checks: seq[string] = @[]): CheckResult =
   result = CheckResult(ok: true, statesExplored: 0, counterexample: @[],
                        message: "")
   let m0 = loadModuleFile(path)
   if memoLimit >= 0:
     m0.memoLimit = memoLimit
+  selectChecks(m0, checks)
   let perms0 = if symmetry: buildPerms(m0.modelGroups)
                else: @[]
   let useSym = symmetry and perms0.len > 1
@@ -170,7 +174,8 @@ proc pexplore*(path: string; maxStates = 100_000; symmetry = false;
     order.add key
 
   var pool = WorkerPool(generation: 0, pending: 0, quitting: false,
-                        symmetry: symmetry, memoLimit: memoLimit, path: path)
+                        symmetry: symmetry, memoLimit: memoLimit, path: path,
+                        checks: checks)
   initLock pool.lock
   initCond pool.workCond
   initCond pool.doneCond
@@ -227,7 +232,6 @@ proc pexplore*(path: string; maxStates = 100_000; symmetry = false;
           inc result.statesExplored
           if not pool.chunks[w].items[j].invOk:
             result.ok = false
-            result.message = "invariant violated"
             var pathIdxs: seq[int] = @[]
             var idx = int(fi)
             while idx >= 0:
@@ -236,6 +240,7 @@ proc pexplore*(path: string; maxStates = 100_000; symmetry = false;
             for i in countdown(pathIdxs.high, 0):
               result.counterexample.add decodeState(m0,
                 unpackState(interners, order[pathIdxs[i]]))
+            result.message = violation(m0, result.counterexample[^1])
             return
           for enc in pool.chunks[w].items[j].succs:
             let key = internState(interners, enc)

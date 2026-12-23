@@ -20,6 +20,11 @@ type
     frees*: seq[SymId]     ## sorted, constants removed
     memoizable*: bool
 
+  Check* = object
+    ## A state predicate that every reachable state must satisfy.
+    name*: string          ## set when selected by name, "" for (check ...)
+    body*: Cursor
+
   Module* = ref object
     buf*: TokenBuf
     pool*: Pool
@@ -38,7 +43,7 @@ type
     memoMisses*: int
     initBody*: Cursor
     nextBody*: Cursor
-    checkBody*: Cursor
+    checks*: seq[Check]    ## the last (check ...), or the selected definitions
     stutterVars*: seq[SymId]
     hasSpec*: bool
     hasCheck*: bool
@@ -61,6 +66,32 @@ proc withBind*(f: Frame; s: SymId; v: Value): Frame =
   result.env[s] = v
   result.primed = f.primed
   result.atStack = f.atStack
+
+proc selectedDefs*(m: Module; names: seq[string]): seq[Cursor] =
+  ## The bodies of the named definitions; names may be bare or qualified.
+  var seen = initHashSet[string]()
+  var selected = initHashSet[SymId]()
+  for name in names:
+    if name.len == 0 or seen.containsOrIncl(name):
+      raiseEval("empty or duplicate selected definition: " & name)
+    var matches: seq[SymId]
+    for s in m.defs.keys:
+      let full = m.pool.poolSym(s)
+      if full == name or full.split('.')[0] == name:
+        matches.add s
+    if matches.len != 1:
+      raiseEval("unknown or ambiguous selected definition: " & name)
+    if selected.containsOrIncl(matches[0]):
+      raiseEval("duplicate selected definition: " & name)
+    result.add m.defs[matches[0]].body
+
+proc selectChecks*(m: Module; names: seq[string]) =
+  ## Check the named definitions instead of the module's (check ...).
+  if names.len == 0: return
+  let bodies = selectedDefs(m, names)
+  m.checks = @[]
+  for i, body in bodies:
+    m.checks.add Check(name: names[i], body: body)
 
 proc evalExpr*(m: Module; c: var Cursor; f: Frame): Value
 proc evalAction*(m: Module; c: var Cursor; f: Frame): seq[Frame]
@@ -820,3 +851,17 @@ proc checkInvariant*(m: Module; st: State; inv: Cursor): bool =
     f.env[k] = v
   var body = inv
   asBool(evalExpr(m, body, f))
+
+proc checksHold*(m: Module; st: State): bool =
+  for check in m.checks:
+    if not checkInvariant(m, st, check.body): return false
+  true
+
+proc violation*(m: Module; st: State): string =
+  ## The message for a state where checksHold is false. It names the first
+  ## broken definition when the checks were selected by name.
+  result = "invariant violated"
+  for check in m.checks:
+    if not checkInvariant(m, st, check.body):
+      if check.name.len > 0: result.add ": " & check.name
+      return

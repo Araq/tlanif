@@ -51,26 +51,10 @@ proc bit(i: int): uint64 {.inline.} = 1'u64 shl i
 proc groupMask(count: int): uint64 =
   if count == 64: high(uint64) else: bit(count) - 1
 
-proc selectedDefs(m: Module; names: seq[string]): seq[Cursor] =
-  if names.len > 64: raiseEval("at most 64 goals or fairness groups are supported")
-  var seen = initHashSet[string]()
-  var selected = initHashSet[SymId]()
-  for name in names:
-    if name.len == 0 or seen.containsOrIncl(name):
-      raiseEval("empty or duplicate selected definition: " & name)
-    var matches: seq[SymId]
-    for s in m.defs.keys:
-      let full = m.pool.poolSym(s)
-      if full == name or full.split('.')[0] == name:
-        matches.add s
-    if matches.len != 1:
-      raiseEval("unknown or ambiguous selected definition: " & name)
-    if selected.containsOrIncl(matches[0]):
-      raiseEval("duplicate selected definition: " & name)
-    result.add m.defs[matches[0]].body
-
 proc validateOptions(m: Module; opts: LiveOptions) =
   if opts.goals.len == 0: raiseEval("liveness requires at least one selected goal")
+  if opts.goals.len > 64 or opts.fairness.len > 64:
+    raiseEval("at most 64 goals or fairness groups are supported")
   if opts.maxStates <= 0 or opts.maxStates > int(high(int32)):
     raiseEval("liveness state cap must be in 1..2147483647")
   var vars = initHashSet[SymId]()
@@ -259,7 +243,7 @@ proc validateWitness*(m: Module; opts: LiveOptions; goal: GoalResult) =
     raiseEval("internal error: witness does not start in Init")
   for path in [goal.prefix, goal.loop]:
     for i in 0 ..< path.len:
-      if not checkInvariant(m, path[i], m.checkBody):
+      if not checksHold(m, path[i]):
         raiseEval("internal error: unsafe witness state")
       if i + 1 < path.len and path[i] != path[i+1] and
           path[i+1] notin successors(m, path[i]):
@@ -311,7 +295,7 @@ proc checkLiveness*(m: Module; opts: LiveOptions): LiveResult =
     loadState(cm, enc)
     var st: State
     if opts.reference: st = decodeState(m, enc)
-    let invOk = if opts.reference: checkInvariant(m, st, m.checkBody)
+    let invOk = if opts.reference: checksHold(m, st)
                 else: checkInv(cm)
     if not invOk:
       return LiveResult(status: TSafetyFailure, states: g.nodes.len,

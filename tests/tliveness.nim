@@ -229,6 +229,29 @@ block safety_compatibility:
     stdout.writeLine file & ": reference/parallel agree, " & $r.statesExplored &
       " checked states, " & (if r.ok: "pass" else: "invariant failure")
 
+block selected_checks:
+  # Counts to 3. The spec checks only Low; High and Even are plain definitions.
+  let path = "bin/selected_checks.nif"
+  writeFile path, model("(and (lt pc.0. 3) (prime pc.0. (plus pc.0. 1)))", "(true)",
+    "(def :Low.0. (ge pc.0. 0)) (def :High.0. (lt pc.0. 3)) (def :NotTwo.0. (neq pc.0. 2))",
+    inv = "Low.0.")
+  proc both(checks: seq[string]): string =
+    let m = loadModuleFile(path)
+    selectChecks(m, checks)
+    let r = explore(m)
+    let p = pexplore(path, jobs = 4, checks = checks)
+    doAssert formatCounterexample(r) == formatCounterexample(p)
+    doAssert r.counterexample.len == p.counterexample.len
+    result = r.message & " after " & $r.counterexample.len
+  doAssert both(@[]) == "ok — explored 4 states after 0"
+  doAssert both(@["Low", "High"]) == "invariant violated: High after 4"
+  doAssert both(@["High", "NotTwo"]) == "invariant violated: NotTwo after 3"
+  doAssert execCmdEx("bin/tlanif --check:Low " & path).exitCode == 0
+  doAssert execCmdEx("bin/tlanif --check:Low --check:NotTwo --jobs:2 " & path).exitCode == 2
+  doAssert execCmdEx("bin/tlanif --live:Goal --check:NotTwo " & path).exitCode == 2
+  for flags in ["--check:Missing", "--check:", "--check:Low,Low", "--check:Missing --jobs:2"]:
+    doAssert execCmdEx("bin/tlanif " & flags & " " & path).exitCode == 1
+
 block cli_rejections_and_exit_codes:
   for flags in ["--live:Goal --sym", "--live:Goal --jobs:1", "--live:Goal --jobs:0",
       "--fair:FairProgress", "--live-eval:reference", "--live:Missing", "--live:",
