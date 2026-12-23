@@ -62,4 +62,6 @@ jobs:
 
       - name: Run tests
         working-directory: tlanif
-        run: nim c -r -d:release tests/tliveness.nim
+        run: |
+          nim c -r -d:release tests/tliveness.nim
+          nim c -r -d:release tests/tstatestore.nim
