@@ -101,7 +101,11 @@ locals the input does not declare (its temps).
   whether its destructor does anything (a `ref`, a closure, a hand-written
   `=destroy`). Lifted hooks alone do not count. Which types the cycle
   collector traces is the lifter's decision: a dropped `trace` is not
-  checked.
+  checked. A loop may disappear when it ran at least one hook, all of them
+  are no-ops, and the rest of it only counts: no calls, assignments only to
+  locals that nothing outside of the loop uses, jumps only to its exit. That
+  such a loop would have stopped is taken on trust (the duplifier deletes
+  it so that no later pass has to prove it).
 - **Moves.** A location's value put into an owning position (a `var`/`let`
   value, an assignment to an owning location, a `sink` parameter, a part of
   a constructor that is itself owned) must be fresh, a `=dup`, or emptied by

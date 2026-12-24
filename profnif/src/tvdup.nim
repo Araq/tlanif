@@ -16,7 +16,11 @@
 ##   replaced by its initializer at its use; `var lhs = addr(L)` makes
 ##   `deref lhs` stand for `L`;
 ## - `=dup(x)` is `x`, `=copy(d, s)` and `=sink(d, s)` are `d = s`;
-## - `newobj` is lowered to `allocFixed`, a nil check and an `oconstr`.
+## - `newobj` is lowered to `allocFixed`, a nil check and an `oconstr`;
+## - a loop that only ran trivial hooks is gone: what is left of it only
+##   counts (no calls; assignments only to locals used nowhere else; jumps
+##   only to the label after it). That it would have stopped is taken on
+##   trust.
 ##
 ## **Moves.** Putting a temp's initializer back is only right if nothing
 ## between the temp and its use changes it, and that is what a move does: it
@@ -58,6 +62,8 @@ type
     stack: seq[Moves]             ## the statement lists being checked
     dropped*: int                 ## input `destroy`/`wasmoved` on trivial types dropped
     tracesDropped*: int           ## input `trace` calls dropped (the lifter's call)
+    loopsDropped*: int            ## input loops dropped: they only ran trivial hooks
+    inRoutine: Cursor             ## the input routine being checked
 
 proc err(t: var TvDup; n: Cursor; msg: string) =
   var w = infoStr(n)
@@ -393,6 +399,67 @@ proc retViaResult(t: var TvDup; a: Cursor; ys: seq[Cursor]; j: var int; where: v
       j = k + 1
       result = true
 
+proc uses(n: Cursor; s: SymId): int =
+  ## How often `n` reads or writes `s` (its declaration does not count).
+  result = 0
+  if n.kind == Symbol:
+    if n.symId == s: result = 1
+  elif n.kind == TagLit:
+    for x in kids(n): result += uses(x, s)
+
+proc collectLocals(acc: var HashSet[SymId]; n: Cursor) =
+  ## The `var`/`let` locals `n` declares (`result` is not one of them).
+  for x in kids(n):
+    if x.kind == TagLit:
+      if (x.isTag("var") or x.isTag("let")) and kid(x, 0).kind == SymbolDef:
+        acc.incl kid(x, 0).symId
+      collectLocals(acc, x)
+
+proc onlyCounts(t: var TvDup; n, loop: Cursor; exit: SymId; locals: HashSet[SymId];
+                hooks: var int): bool =
+  ## Is the effect of `n` invisible outside of `loop`, once its trivial hooks
+  ## are gone? It may assign locals that nothing outside of the loop uses, and
+  ## jump only to `exit`.
+  result = true
+  if n.kind == TagLit:
+    if droppable(n):
+      # its operands are dropped with it
+      result = t.trivialMagic(n)
+      if result: inc hooks
+    elif n.isTag("asgn"):
+      let x = kid(n, 0)
+      result = x.kind == Symbol and x.symId in locals and
+        uses(t.inRoutine, x.symId) == uses(loop, x.symId) and
+        t.onlyCounts(kid(n, 1), loop, exit, locals, hooks)
+    elif n.isTag("jmp"):
+      result = kid(n, 0).kind == Symbol and kid(n, 0).symId == exit
+    else:
+      const counting = ["scope", "stmts", "continue", "var", "let", "lab", "ite", "loop",
+        "le", "lt", "eq", "neq", "not", "add", "sub", "mul", "par", "suf", "conv",
+        "hconv", "dot", "deref", "hderef", "true", "false", "i", "u", "c", "f", "bool"]
+      result = tag(n) in counting
+      for x in kids(n):
+        if result: result = t.onlyCounts(x, loop, exit, locals, hooks)
+
+proc deadHookLoop(t: var TvDup; loop, after: Cursor): bool =
+  ## `while i < s.len: =destroy(s[i]); inc i` exists to run the hook. When that
+  ## is trivial and only the counting is left, the duplifier deletes the loop.
+  ## `after` is the statement after it, which must be the loop's exit label.
+  ## Taken on trust: that the loop terminated. The hooks' contracts bound the
+  ## counters, and a loop that only counts cannot do anything but stop or not.
+  result = false
+  if loop.isTag("loop") and after.isTag("lab") and kid(after, 0).isSym and
+      not t.inRoutine.cursorIsNil:
+    var locals = initHashSet[SymId]()
+    collectLocals(locals, t.inRoutine)
+    var hooks = 0
+    let before = (t.dropped, t.tracesDropped)
+    result = t.onlyCounts(loop, loop, kid(after, 0).symId, locals, hooks) and hooks > 0
+    if result:
+      inc t.loopsDropped
+    else:
+      (t.dropped, t.tracesDropped) = before
+
 proc sameList(t: var TvDup; xs, ys: seq[Cursor]; parent: Cursor; where: var Cursor): bool =
   var i = 0
   var j = 0
@@ -411,6 +478,11 @@ proc sameList(t: var TvDup; xs, ys: seq[Cursor]; parent: Cursor; where: var Curs
       t.fail = (default(Cursor), default(Cursor))
       t.failWhy = ""
       i += 2
+      inc j
+    elif i + 1 < xs.len and ys[j].kind == DotToken and t.deadHookLoop(xs[i], xs[i+1]):
+      t.fail = (default(Cursor), default(Cursor))
+      t.failWhy = ""
+      inc i
       inc j
     elif t.injected(ys[j]):
       t.fail = (default(Cursor), default(Cursor))
@@ -463,6 +535,7 @@ proc sameImpl(t: var TvDup; a, b: Cursor; where: var Cursor): bool =
     t.ty.register(a)
     t.ty.register(b)
     if kid(a, 0).isSym: t.routine = t.p.baseName(kid(a, 0).symId)
+    t.inRoutine = a
   # what the input already has, the output keeps unchanged
   let mark = t.uses
   if a.kind == TagLit and b.kind == TagLit and a.cursorTagId == b.cursorTagId:

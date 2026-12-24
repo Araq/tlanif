@@ -72,7 +72,8 @@ proc validate(paths, files: seq[string]) =
   echo "profcheck: destroyer: ", files.len - 1, " modules, ", t.routines, " routines, ",
        t.destroys, " destroys checked, ", t.errors.len, " errors"
   echo "profcheck: duplifier: ", dupModules, " modules, ", d.temps, " temps and ",
-       d.hooks, " hook calls undone, ", d.moves, " moves checked, ", d.errors.len, " errors"
+       d.hooks, " hook calls undone, ", d.moves, " moves checked, ",
+       d.loopsDropped, " loops of trivial hooks dropped, ", d.errors.len, " errors"
   echo "profcheck: eraiser: ", raiseModules, " modules, ", r.routines, " routines (",
        r.lowered, " lowered before), ",
        r.checks, " checks, ", r.raises, " ways out, ", r.tries, " tries and ",
