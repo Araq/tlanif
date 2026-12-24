@@ -53,7 +53,7 @@ type
     m*: Module
     ctx*: Ctx
     nvars*: int
-    inv: CExpr
+    invs: seq[CExpr]
     nextRun: Cont
     goals: seq[CExpr]
     fairActions: seq[Cont]
@@ -823,8 +823,9 @@ proc compileModule*(m: Module; goals: seq[Cursor] = @[];
   for i in 0 ..< m.variables.len:
     sc.slotOf[m.variables[i]] = i
 
-  var invBody = m.checkBody
-  cm.inv = compileExpr(cm, invBody, sc)
+  for check in m.checks:
+    var invBody = check.body
+    cm.invs.add compileExpr(cm, invBody, sc)
 
   let ctx = cm.ctx
   let emitK: Cont = proc() = ctx.emit()
@@ -882,7 +883,9 @@ var invCalls* {.threadvar.}: int
 
 proc checkInv*(cm: CompiledModule): bool =
   inc invCalls
-  guardBool(cm.inv())
+  for inv in cm.invs:
+    if not guardBool(inv()): return false
+  true
 
 proc checkGoal*(cm: CompiledModule; index: int): bool =
   guardBool(cm.goals[index]())

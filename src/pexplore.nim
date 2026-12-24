@@ -16,7 +16,7 @@
 ## shortest-path and `parent` reconstruction is unchanged.
 
 import std / [tables, sets, locks, syncio]
-import nifcore, eval, loader, explore, compile, statecodec
+import nifcore, eval, loader, explore, compile, statecodec, statestore
 when defined(countApply): import value
 export statecodec
 
@@ -39,6 +39,7 @@ type
     symmetry: bool
     memoLimit: int         ## -1 = keep the loader default
     path: string
+    checks: seq[string]    ## definitions to check instead of (check ...)
     chunks: seq[Chunk]
 
   WorkerArg = tuple[pool: ptr WorkerPool, idx: int]
@@ -105,6 +106,7 @@ proc workerLoop(arg: WorkerArg) {.thread.} =
           let m = loadModuleFile(p.path)
           if p.memoLimit >= 0:
             m.memoLimit = p.memoLimit
+          selectChecks(m, p.checks)
           if p.symmetry:
             perms = buildPerms(m.modelGroups)
           useSym = p.symmetry and perms.len > 1
@@ -135,23 +137,24 @@ proc runLevel(p: ptr WorkerPool) =
   release p.lock
 
 proc pexplore*(path: string; maxStates = 100_000; symmetry = false;
-               jobs = 2; memoLimit = -1): CheckResult =
+               jobs = 2; memoLimit = -1;
+               checks: seq[string] = @[]): CheckResult =
   result = CheckResult(ok: true, statesExplored: 0, counterexample: @[],
                        message: "")
   let m0 = loadModuleFile(path)
   if memoLimit >= 0:
     m0.memoLimit = memoLimit
+  selectChecks(m0, checks)
   let perms0 = if symmetry: buildPerms(m0.modelGroups)
                else: @[]
   let useSym = symmetry and perms0.len > 1
   if useSym:
     stderr.writeLine "symmetry reduction: " & $perms0.len & " permutations"
 
-  # visited/order are keyed by packed per-variable intern indices, not by
+  # The visited states are keyed by packed per-variable intern indices, not by
   # the encoded state bytes; workers still speak encoded bytes.
   var interners = newSeq[Interner](m0.variables.len)
-  var visited = initTable[string, int32]()
-  var order: seq[string] = @[]
+  var states = initStateStore(4 * m0.variables.len)
   var parent: seq[int32] = @[]
   var frontier: seq[int32] = @[]
 
@@ -163,14 +166,13 @@ proc pexplore*(path: string; maxStates = 100_000; symmetry = false;
   for st0 in inits:
     let st = if useSym: canonicalState(m0, st0, perms0) else: st0
     let key = internState(interners, encodeState(m0, st))
-    if key in visited: continue
-    visited[key] = int32(order.len)
+    if not states.addIfNew(key): continue
     parent.add -1'i32
-    frontier.add int32(order.len)
-    order.add key
+    frontier.add int32(states.len - 1)
 
   var pool = WorkerPool(generation: 0, pending: 0, quitting: false,
-                        symmetry: symmetry, memoLimit: memoLimit, path: path)
+                        symmetry: symmetry, memoLimit: memoLimit, path: path,
+                        checks: checks)
   initLock pool.lock
   initCond pool.workCond
   initCond pool.doneCond
@@ -215,7 +217,7 @@ proc pexplore*(path: string; maxStates = 100_000; symmetry = false;
         pool.chunks[w].items.setLen 0
         pool.chunks[w].err.setLen 0
         for k in starts[w] ..< starts[w + 1]:
-          pool.chunks[w].states.add unpackState(interners, order[frontier[k]])
+          pool.chunks[w].states.add unpackState(interners, states[frontier[k]])
 
       runLevel(addr pool)
 
@@ -227,7 +229,6 @@ proc pexplore*(path: string; maxStates = 100_000; symmetry = false;
           inc result.statesExplored
           if not pool.chunks[w].items[j].invOk:
             result.ok = false
-            result.message = "invariant violated"
             var pathIdxs: seq[int] = @[]
             var idx = int(fi)
             while idx >= 0:
@@ -235,20 +236,19 @@ proc pexplore*(path: string; maxStates = 100_000; symmetry = false;
               idx = int(parent[idx])
             for i in countdown(pathIdxs.high, 0):
               result.counterexample.add decodeState(m0,
-                unpackState(interners, order[pathIdxs[i]]))
+                unpackState(interners, states[pathIdxs[i]]))
+            result.message = violation(m0, result.counterexample[^1])
             return
           for enc in pool.chunks[w].items[j].succs:
             let key = internState(interners, enc)
-            if key notin visited:
-              visited[key] = int32(order.len)
+            if states.addIfNew(key):
               parent.add fi
-              nextFrontier.add int32(order.len)
-              order.add key
+              nextFrontier.add int32(states.len - 1)
 
       if result.statesExplored - lastProgress >= 50_000:
         lastProgress = result.statesExplored
         stderr.writeLine "  ... " & $result.statesExplored & " explored, " &
-          $order.len & " seen, |frontier|=" & $(frontier.len - fpos - n) &
+          $states.len & " seen, |frontier|=" & $(frontier.len - fpos - n) &
           "+" & $nextFrontier.len
       if result.statesExplored > maxStates:
         fail "state limit exceeded (" & $maxStates & ")"

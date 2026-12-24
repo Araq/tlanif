@@ -89,9 +89,9 @@ proc explore*(m: Module; maxStates = 100_000; symmetry = false): CheckResult =
       result.message = "state limit exceeded (" & $maxStates & ")"
       return
 
-    if not checkInvariant(m, st, m.checkBody):
+    if not checksHold(m, st):
       result.ok = false
-      result.message = "invariant violated"
+      result.message = violation(m, st)
       # reconstruct path
       var idx = visited[st]
       var path: seq[State] = @[]

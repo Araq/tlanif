@@ -14,6 +14,9 @@ Usage:
                                     # also uses interned state storage
   tlanif --memo-limit:N <spec.nif>  # def-memo entry cap per module (0 = unbounded)
   tlanif --sym <spec.nif>           # safety symmetry reduction
+  tlanif --check:InvA,InvB <spec.nif>
+                                    # check these definitions instead of
+                                    # (check ...), and name the broken one
   tlanif --live:GoalA,GoalB --fair:ActionA,ActionB <spec.nif>
                                     # []<> each named goal under weak fairness
 
@@ -35,7 +38,7 @@ proc main() =
   var jobs = 0          # 0 = --jobs not given: sequential reference explorer
   var memoLimit = -1    # -1 = keep the loader default
   var file = ""
-  var goals, fairness: seq[string]
+  var goals, fairness, checks: seq[string]
   var liveSeen, fairSeen, evaluatorSeen, jobsSeen: bool
   var reference = false
   for i in 1 .. paramCount():
@@ -50,6 +53,8 @@ proc main() =
       memoLimit = parseInt(a["--memo-limit:".len .. ^1])
     elif a == "--sym":
       symmetry = true
+    elif a.startsWith("--check:"):
+      checks.add a["--check:".len .. ^1].split(',')
     elif a.startsWith("--live:"):
       liveSeen = true
       goals.add a["--live:".len .. ^1].split(',')
@@ -87,6 +92,7 @@ proc main() =
         raiseEval("liveness does not support --sym or --jobs")
       let m = loadModuleFile(file)
       if memoLimit >= 0: m.memoLimit = memoLimit
+      selectChecks(m, checks)
       let r = checkLiveness(m, LiveOptions(goals: goals, fairness: fairness,
         maxStates: maxStates, reference: reference))
       let output = formatLiveness(m, r)
@@ -100,11 +106,12 @@ proc main() =
       of TNoFairBehavior: quit(5)
     var r: CheckResult
     if jobs >= 1:
-      r = pexplore.pexplore(file, maxStates, symmetry, jobs, memoLimit)
+      r = pexplore.pexplore(file, maxStates, symmetry, jobs, memoLimit, checks)
     else:
       let m = loadModuleFile(file)
       if memoLimit >= 0:
         m.memoLimit = memoLimit
+      selectChecks(m, checks)
       r = explore(m, maxStates, symmetry)
       let total = m.memoHits + m.memoMisses
       if total > 0:

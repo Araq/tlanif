@@ -84,12 +84,12 @@ proc loadCheck(m: Module; c: var Cursor) =
       let s = c.symId
       c.inc
       if s in m.defs:
-        m.checkBody = m.defs[s].body
+        m.checks = @[Check(body: m.defs[s].body)]
         m.hasCheck = true
       else:
         raiseEval("check symbol not defined: " & m.pool.poolSym(s))
     else:
-      m.checkBody = c
+      m.checks = @[Check(body: c)]
       m.hasCheck = true
       c.skip
 

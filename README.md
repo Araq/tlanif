@@ -32,6 +32,11 @@ Two things that bite when writing specs:
   use `t.0`). Writing `t.0.` makes it a module-qualified symbol, which fails
   later with a confusing "unbound symbol: t.0.<module>".
 
+By default the `(check ...)` of the spec is checked. `--check` selects other
+definitions, and a violation then names the one that is broken:
+
+  bin/tlanif --check:Inv examples/mutex_bug.nif
+
 Quick overview over the codebase:
 
 | Module        | description        |
