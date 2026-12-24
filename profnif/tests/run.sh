@@ -254,39 +254,42 @@ else
   fail "examples/tv/passive.nim does not compile"
 fi
 
+# lgmutant NAME PERL-SUBSTITUTION EXPECTED-MESSAGE: a mutated Leng module,
+# next to the Leng of the modules it calls and below its `.s.nif`; the module
+# is `$lgfile`, compiled into `$lgnc`
+lgmutant() {
+  d="$WORK/lg-$1"
+  rm -rf "$d"
+  mkdir -p "$d/c"
+  cp -R "$lgnc/c/$lgsuffix" "$d/c/"
+  cp "$lgnc/$lgsuffix.s.nif" "$d/"
+  perl -0pe "$2" "$lgfile" > "$d/c/$lgsuffix/$lgsuffix.c.nif"
+  if cmp -s "$lgfile" "$d/c/$lgsuffix/$lgsuffix.c.nif"; then
+    fail "leng mutant $1 did not change the module"
+  elif bin/profnif "$d/c/$lgsuffix/$lgsuffix.c.nif" --out:"$d/out" > "$d/log" 2>&1; then
+    fail "leng mutant $1 was proven"
+  elif grep -q -- "$3" "$d/log"; then
+    echo "ok   leng mutant $1: $(grep -m1 -- "$3" "$d/log" | sed 's/.*Error: //')"
+  else
+    fail "leng mutant $1 rejected for another reason:"
+    cat "$d/log"
+  fi
+}
+
 # M4: the Leng instances of `seq[int]`'s primitives over the heap
 if "$NIMONY" c --nimcache:"$WORK/nc-seqs" examples/leng/seqs.nim > "$WORK/seqs.log" 2>&1; then
+  lgnc="$WORK/nc-seqs"
   b=$(ls "$WORK"/nc-seqs/*.build.nif | head -1)
   lgsuffix=$(basename "${b%.build.nif}")
   lgfile="$WORK/nc-seqs/c/$lgsuffix/$lgsuffix.c.nif"
   if bin/profnif "$lgfile" --out:"$WORK/lg" > "$WORK/lg.log" 2>&1 &&
-      grep -q "^profnif: leng: 8 routines" "$WORK/lg.log" &&
+      grep -q "^profnif: leng: 9 routines" "$WORK/lg.log" &&
       bin/profcheck "$lgfile" "$WORK/lg.cert.nif" > "$WORK/lgc.log" 2>&1; then
     echo "ok   leng: $(grep "obligations proved" "$WORK/lg.log" | sed "s/^profnif: //"), checked"
   else
     fail "leng proofs of examples/leng/seqs.nim:"
     cat "$WORK/lg.log" "$WORK/lgc.log"
   fi
-  # lgmutant NAME PERL-SUBSTITUTION EXPECTED-MESSAGE: a mutated Leng module,
-  # next to the Leng of the modules it calls and below its `.s.nif`
-  lgmutant() {
-    d="$WORK/lg-$1"
-    rm -rf "$d"
-    mkdir -p "$d/c"
-    cp -R "$WORK/nc-seqs/c/$lgsuffix" "$d/c/"
-    cp "$WORK/nc-seqs/$lgsuffix.s.nif" "$d/"
-    perl -0pe "$2" "$lgfile" > "$d/c/$lgsuffix/$lgsuffix.c.nif"
-    if cmp -s "$lgfile" "$d/c/$lgsuffix/$lgsuffix.c.nif"; then
-      fail "leng mutant $1 did not change the module"
-    elif bin/profnif "$d/c/$lgsuffix/$lgsuffix.c.nif" --out:"$d/out" > "$d/log" 2>&1; then
-      fail "leng mutant $1 was proven"
-    elif grep -q -- "$3" "$d/log"; then
-      echo "ok   leng mutant $1: $(grep -m1 -- "$3" "$d/log" | sed 's/.*Error: //')"
-    else
-      fail "leng mutant $1 rejected for another reason:"
-      cat "$d/log"
-    fi
-  }
   lgmutant lenfield 's/(\(asgn\S* result\.\d+\s*\(dot\S* s\.\d+\S*) len\.0 0\)/$1 data.0 0)/' 'the contract of `len` holds'
   lgmutant uninit 's/\(asgn\S* (result\.\d+)\s*\(dot\S* s\.\d+\S* len\.0 0\)\)//' 'reads a local before it is written'
   lgmutant wrongval 's/(data\.0 0\)i\.\d+\S*\))elem\.(\d+)/${1}i.2/' 'the contract of `\[\]=` holds'
@@ -310,6 +313,29 @@ if "$NIMONY" c --nimcache:"$WORK/nc-seqs" examples/leng/seqs.nim > "$WORK/seqs.l
   lgmutant userleak 's/(:fill\..*?)dealloc\.1\.sysvq0asl/${1}allocatedSize.0.sysvq0asl/s' 'frees all the memory it owns'
 else
   fail "examples/leng/seqs.nim does not compile"
+fi
+
+# M4: the user's routines, whole: the hooks nimony inlines into them, and the
+# helpers they reach through their contracts
+if "$NIMONY" c --nimcache:"$WORK/nc-hooks" examples/leng/hooks.nim > "$WORK/hooks.log" 2>&1; then
+  lgnc="$WORK/nc-hooks"
+  b=$(ls "$lgnc"/*.build.nif | head -1)
+  lgsuffix=$(basename "${b%.build.nif}")
+  lgfile="$lgnc/c/$lgsuffix/$lgsuffix.c.nif"
+  if bin/profnif "$lgfile" --out:"$WORK/hk" > "$WORK/hk.log" 2>&1 &&
+      grep -q "^profnif: leng: 9 routines" "$WORK/hk.log" &&
+      bin/profcheck "$lgfile" "$WORK/hk.cert.nif" > "$WORK/hkc.log" 2>&1; then
+    echo "ok   leng hooks: $(grep "obligations proved" "$WORK/hk.log" | sed "s/^profnif: //"), checked"
+  else
+    fail "leng proofs of examples/leng/hooks.nim:"
+    cat "$WORK/hk.log" "$WORK/hkc.log"
+  fi
+  # `setLen` without its capacity check writes past the block; `resize`
+  # claiming success when `realloc` failed breaks the summary its callers use
+  lgmutant setlencap 's/(:grown\..*?)\(lt[^\s)]* `x`h\.\d+[^\s)]* newSize`h\.\d+[^\s)]*\)/${1}(false)/s' 'the write is within the block'
+  lgmutant resizelie 's/(:resize\..*?oomHandler.*?\(asgn\S* result\.\d+\s*\()false/${1}true/s' 'the contract of `resize` holds'
+else
+  fail "examples/leng/hooks.nim does not compile"
 fi
 
 if [ $fails -ne 0 ]; then

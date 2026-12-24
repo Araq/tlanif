@@ -61,6 +61,14 @@
 ## result is arbitrary. A local whose address is taken lives in a stack
 ## slot, which is gone when its routine returns.
 ##
+## **Summaries.** A contract marked `(summary)` stands for its routine at
+## call sites, with `var seq` and `int` parameters: each `seq` is folded at
+## the call (`capN` is its block's size), changed as the contract allows
+## (`ysN`, `capyN`) and unfolded again; the rest of the heap stays. The
+## routine itself, an instance of this module or a routine of `std/system`,
+## is proven against the contract in the same run. `(keeps lenN)` reuses
+## the length's term, with the obligation that the contract implies it.
+##
 ## **Routines.** Those with a contract in the spec, and the module's own
 ## routines that take only `int`s, under no contract: memory safety and no
 ## leaks.
@@ -82,7 +90,8 @@
 ## (see `loop`) and then checked like any other obligation, on entry and at
 ## `continue` after a run of the body from an arbitrary state that satisfies
 ## it: a wrong choice can only make proofs fail. Memory the body does not fill
-## must be exactly as it was.
+## must be exactly as it was. After the loop, a counter with a bound `E` is
+## `E` (an obligation), and the state is written with `E` for it.
 ##
 ## **Arrays** held in locals (`@`'s parameter) are sequences of known length;
 ## an index out of range is an obligation.
@@ -169,6 +178,8 @@ type
     name: string
     kinds: seq[ParamKind]
     requires, ensures: Cursor
+    summary: bool        ## call sites use the contract instead of the body
+    keeps: seq[string]   ## `len<i>.0`: the seq's length is unchanged
 
   SeqParam = object
     idx: int
@@ -201,6 +212,8 @@ type
     sysSuffix: string              ## `std/system`'s module suffix
     mainSuffix: string             ## the main module's suffix
     opaque*: int                   ## calls into other modules taken as opaque
+    pending: seq[(Cursor, Contract)] ## `std/system` routines used by contract, to prove
+    scheduled: HashSet[string]
 
 proc failL(msg: string; n: Cursor) {.noreturn.} =
   fatal "leng: " & msg & ": " & (let i = infoStr(n); if i.len > 0: i else: show(n))
@@ -374,6 +387,7 @@ proc vc(l: var Lg; p: var Path; goal: Term; kind, desc: string; n: Cursor) =
   if p.done or l.g.s.op(goal) == TTrue: return
   let w = infoStr(n)
   let g = l.skolemGoal(goal)
+  if l.g.s.op(g) == TTrue: return
   l.g.vcs.add Vc(name: "vc." & $l.g.vcs.len, kind: kind, where: (if w.len > 0: w else: l.where),
                  desc: desc, routine: l.routine, vars: l.vars, hyps: p.hyps, goal: g)
   if l.g.s.op(goal) != TFalse: p.hyps.add goal
@@ -812,7 +826,7 @@ proc unboxAll(l: var Lg; p: var Path) =
 proc assignValue(l: var Lg; p: var Path; lhs: Cursor; v: Value) =
   ## `lhs = v` for a value already computed.
   let t = l.typeOf(p, lhs)
-  if lhs.kind == Symbol and p.boxes.hasKey(lhs.symId):
+  if lhs.isSym and p.boxes.hasKey(lhs.symId):
     l.storeValue(p, p.boxes.getOrDefault(lhs.symId), t, v, lhs)
   elif l.isObjType(t):
     if lhs.isSym:
@@ -945,6 +959,8 @@ proc opaqueCall(l: var Lg; p: var Path; n, dest: Cursor) =
           if lt.bits < 64: l.assume(p, l.rangeGoal(x, lt))
         l.assignValue(p, dest, Value(t: x))
 
+proc byContract(l: var Lg; p: var Path; n, dest, decl: Cursor): bool
+
 proc call(l: var Lg; p: var Path; n: Cursor; dest: Cursor) =
   ## `dest = n` or the statement `n`, `n` a call.
   let s = addr l.g.s
@@ -1033,6 +1049,7 @@ proc call(l: var Lg; p: var Path; n: Cursor; dest: Cursor) =
     if decl.cursorIsNil:
       l.stop(p, "the callee `" & l.sym(f) & "` is known", n)
       return
+    if l.byContract(p, n, dest, decl): return
     var depth = 0
     for fr in p.frames:
       if fr.call: inc depth
@@ -1316,6 +1333,19 @@ proc loop(l: var Lg; p: var Path; c: Cursor; body: Cursor; n: Cursor) =
   b.frames = @[Frame(list: body, idx: 0)]
   l.run(b)
   l.assume(p, s[].mkNot(l.ev(p, c)))
+  if bound != NoTerm and not p.done:
+    # the counter stopped at the bound: what follows computes from `E`, and
+    # finds the chunks the loop left by that term
+    l.vc(p, s[].mkEq(i, bound), "loop", "the loop stops at its bound", n)
+    var sub = initTable[string, Term]()
+    sub[inv.iVar] = bound
+    for ch in p.heap.mitems:
+      ch.base = s[].substVars(ch.base, sub)
+      if ch.val != NoTerm: ch.val = s[].substVars(ch.val, sub)
+      if ch.len != NoTerm: ch.len = s[].substVars(ch.len, sub)
+    for x, v in p.env.mpairs:
+      if v.t != NoTerm: v.t = s[].substVars(v.t, sub)
+      for f, t in v.fields.mpairs: t = s[].substVars(t, sub)
 
 proc closeLoop(l: var Lg; p: var Path; n: Cursor) =
   ## `continue`: the body re-establishes the loop's invariant.
@@ -1444,10 +1474,10 @@ proc run(l: var Lg; p: Path) =
 
 # ---------------------------------------------------------------- contracts
 
-proc specScope(l: Lg): Scope =
+proc specScope(c: Contract; resultSort: Sort): Scope =
   ## Spec variables are parsed as bound and then replaced by their terms.
   result = Scope()
-  for i, k in l.cur.kinds:
+  for i, k in c.kinds:
     result.bound["p" & $i & ".0"] = SInt
     if k == pkArr:
       result.bound["xs" & $i & ".0"] = SSeq
@@ -1456,10 +1486,15 @@ proc specScope(l: Lg): Scope =
       result.bound["ys" & $i & ".0"] = SSeq
       result.bound["len" & $i & ".0"] = SInt
       result.bound["data" & $i & ".0"] = SInt
-  result.bound["result.0"] = l.resultSort
+      result.bound["cap" & $i & ".0"] = SInt
+      result.bound["capy" & $i & ".0"] = SInt
+  result.bound["result.0"] = resultSort
 
-proc unfold(l: var Lg; p: Path; v: Value; xs: Term): seq[Path] =
-  ## The two cases of `seq[int]`'s representation predicate.
+proc specScope(l: Lg): Scope = specScope(l.cur, l.resultSort)
+
+proc unfold(l: var Lg; p: Path; v: Value; xs, cap: Term): seq[Path] =
+  ## The two cases of `seq[int]`'s representation predicate; `cap` is the
+  ## block's size, 0 without one.
   let s = addr l.g.s
   let ln = v.fields.getOrDefault("len.0")
   let d = v.fields.getOrDefault("data.0")
@@ -1469,7 +1504,8 @@ proc unfold(l: var Lg; p: Path; v: Value; xs: Term): seq[Path] =
   l.assume(a, s[].mkEq(d, s[].mkInt(0)))
   l.assume(a, s[].mkEq(ln, s[].mkInt(0)))
   l.assume(a, s[].mkEq(xs, s[].mkApp("snil.0", @[], SSeq)))
-  let bytes = l.fresh("bytes", SInt)
+  l.assume(a, s[].mkEq(cap, s[].mkInt(0)))
+  let bytes = cap
   let used = s[].mkMul(ln, s[].mkInt(8))
   l.assume(b, s[].mkLt(s[].mkInt(0), d))
   l.assume(b, s[].mkLe(s[].mkInt(0), ln))
@@ -1480,9 +1516,10 @@ proc unfold(l: var Lg; p: Path; v: Value; xs: Term): seq[Path] =
   b.heap.add Chunk(kind: ckRaw, base: s[].mkAdd(d, used), len: s[].mkSub(bytes, used))
   result = @[a, b]
 
-proc fold(l: var Lg; p: var Path; v: Value; n: Cursor): Term =
+proc fold(l: var Lg; p: var Path; v: Value; n: Cursor; cap: var Term): Term =
   ## The abstract value of the `seq` value `v`, taking its chunks out of the
-  ## heap. Obligations for what the predicate demands.
+  ## heap, and its block's size in `cap`. Obligations for what the predicate
+  ## demands.
   let s = addr l.g.s
   let ln = v.fields.getOrDefault("len.0")
   let d = v.fields.getOrDefault("data.0")
@@ -1490,8 +1527,10 @@ proc fold(l: var Lg; p: var Path; v: Value; n: Cursor): Term =
   if ia < 0:
     l.vc(p, s[].mkAnd(s[].mkEq(d, s[].mkInt(0)), s[].mkEq(ln, s[].mkInt(0))), "fold",
          "a seq without a buffer is empty", n)
+    cap = s[].mkInt(0)
     return s[].mkApp("snil.0", @[], SSeq)
   let bytes = p.heap[ia].len
+  cap = bytes
   var elems = NoTerm
   var count = NoTerm
   var stop = NoTerm
@@ -1533,7 +1572,9 @@ proc exitPath(l: var Lg; p: var Path; res: Value; n: Cursor) =
       v = p.env.getOrDefault(sp.sym)
     else: continue
     if p.done: return
-    m["ys" & $sp.idx & ".0"] = l.fold(p, v, n)
+    var cap = NoTerm
+    m["ys" & $sp.idx & ".0"] = l.fold(p, v, n, cap)
+    m["capy" & $sp.idx & ".0"] = cap
   for sp in sps:
     if sp.kind == pkSeqRef:
       # the object itself goes back to the caller
@@ -1544,7 +1585,8 @@ proc exitPath(l: var Lg; p: var Path; res: Value; n: Cursor) =
       p.heap = rest
   if l.seqResult and not p.done:
     if res.fields.len == 0: failL "a seq result without a value", n
-    m["result.0"] = l.fold(p, res, n)
+    var cap = NoTerm
+    m["result.0"] = l.fold(p, res, n, cap)
   if p.heap.len > 0:
     l.vc(p, s[].mkFalse(), "leak", "the routine gives back or frees all the memory it owns", n)
   if l.seqResult: discard
@@ -1580,7 +1622,7 @@ proc verify(l: var Lg; decl: Cursor; c: Contract) =
   l.globals = initTable[string, Term]()
   l.resultUsed = not (k[2].isDot or k[2].isTag("void"))
   l.seqResult = l.resultUsed and l.isSeqType(k[2])
-  l.resultSort = if l.seqResult: SSeq else: SInt
+  l.resultSort = if l.seqResult: SSeq elif k[2].isTag("bool"): SBool else: SInt
   var p = Path(ovf: NoTerm)
   var paths: seq[Path] = @[]
   var i = 0
@@ -1636,11 +1678,13 @@ proc verify(l: var Lg; decl: Cursor; c: Contract) =
   let sps = l.seqParams
   for sp in sps:
     var next: seq[Path] = @[]
+    let cap = l.fresh("cap", SInt)
+    l.binding["cap" & $sp.idx & ".0"] = cap
     for q in paths:
       var v = Value(t: NoTerm)
       v.fields["len.0"] = l.binding.getOrDefault("len" & $sp.idx & ".0")
       v.fields["data.0"] = l.binding.getOrDefault("data" & $sp.idx & ".0")
-      var rs = l.unfold(q, v, sp.xs)
+      var rs = l.unfold(q, v, sp.xs, cap)
       # the empty case: `len` and `data` are 0, as constants, so that what
       # is computed from them has constant offsets
       let zero = l.g.s.mkInt(0)
@@ -1689,7 +1733,98 @@ proc loadSpec(l: var Lg) =
                         else: fatal "unknown parameter kind in the seq spec: " & t)
         elif x.isTag("requires"): c.requires = kid(x, 0)
         elif x.isTag("ensures"): c.ensures = kid(x, 0)
+        elif x.isTag("summary"): c.summary = true
+        elif x.isTag("keeps"):
+          for q in kids(x): c.keeps.add(if q.kind == Ident: q.strVal else: symText(q))
       l.contracts.add c
+
+proc byContract(l: var Lg; p: var Path; n, dest, decl: Cursor): bool =
+  ## A call of an instance of this module, or a routine of `std/system`,
+  ## whose contract in the spec is a `(summary)`, with only `var seq` and
+  ## `int` parameters: the contract stands for the body. The callee itself is
+  ## proven against it in this run. Each `seq` is folded at the call (the precondition includes its
+  ## representation), the callee may change it in any way the contract
+  ## allows, and it is unfolded again; the rest of the heap stays.
+  result = false
+  let s = addr l.g.s
+  let f = kid(n, 0)
+  let m0 = moduleOfName(l.g.p.symName(f.symId))
+  if m0.len > 0 and m0 != l.mainSuffix and m0 != l.sysSuffix: return
+  let dk = kids(decl)
+  let rname = l.g.p.baseName(f.symId)
+  var kinds: seq[ParamKind] = @[]
+  for prm in kids(dk[1]): kinds.add l.paramKind(kids(prm)[2])
+  var ci = -1
+  for i, c in l.contracts:
+    if c.summary and c.name == rname and c.kinds == kinds: ci = i
+  if ci < 0: return
+  for k in kinds:
+    if k notin {pkInt, pkSeqRef}: return
+  let rt = dk[2]
+  if not (rt.isDot or rt.isTag("void") or rt.isTag("bool") or rt.isTag("i")): return
+  result = true
+  let c = l.contracts[ci]
+  if m0 == l.sysSuffix and not l.scheduled.containsOrIncl(l.g.p.symName(f.symId)):
+    # proven in this run, like the module's own instances
+    l.pending.add (decl, c)
+  let rsort = if rt.isTag("bool"): SBool else: SInt
+  let k = kids(n)
+  var m = initTable[string, Term]()
+  var refs: seq[(int, Term)] = @[]
+  for i in 0 ..< kinds.len:
+    let a = l.ev(p, k[i + 1])
+    if p.done: return
+    m["p" & $i & ".0"] = a
+    if kinds[i] == pkSeqRef:
+      var v = Value(t: NoTerm)
+      v.fields["len.0"] = l.load(p, a, LType(size: 8, bits: 64), n)
+      v.fields["data.0"] = l.load(p, s[].mkAdd(a, s[].mkInt(8)), LType(size: 8), n)
+      if p.done: return
+      var cap = NoTerm
+      m["xs" & $i & ".0"] = l.fold(p, v, n, cap)
+      m["len" & $i & ".0"] = v.fields.getOrDefault("len.0")
+      m["data" & $i & ".0"] = v.fields.getOrDefault("data.0")
+      m["cap" & $i & ".0"] = cap
+      refs.add (i, a)
+  let scope = specScope(c, rsort)
+  if not c.requires.cursorIsNil:
+    l.vc(p, s[].subst(s[].parseTerm(c.requires, scope), m), "requires",
+         "the precondition of `" & rname & "` holds", n)
+  var paths = @[p]
+  for (i, a) in refs:
+    # a length the contract keeps is the same term, so that addresses
+    # computed from it before the call still find their chunks
+    let keep = "len" & $i & ".0" in c.keeps
+    let ln = if keep: m.getOrDefault("len" & $i & ".0") else: l.fresh("len", SInt)
+    let d = l.fresh("data", SInt)
+    let ys = l.fresh("ys", SSeq)
+    let cap = l.fresh("cap", SInt)
+    m["ys" & $i & ".0"] = ys
+    m["capy" & $i & ".0"] = cap
+    var next: seq[Path] = @[]
+    for q0 in paths:
+      var q = q0
+      l.store(q, a, LType(size: 8, bits: 64), ln, n)
+      l.store(q, s[].mkAdd(a, s[].mkInt(8)), LType(size: 8), d, n)
+      var v = Value(t: NoTerm)
+      v.fields["len.0"] = ln
+      v.fields["data.0"] = d
+      for r in l.unfold(q, v, ys, cap): next.add r
+    paths = next
+  let res = l.fresh("r", rsort)
+  m["result.0"] = res
+  let post = if c.ensures.cursorIsNil: s[].mkTrue()
+             else: s[].subst(s[].parseTerm(c.ensures, scope), m)
+  for q in paths.mitems:
+    for (i, a) in refs:
+      if "len" & $i & ".0" in c.keeps:
+        l.vc(q, s[].mkImplies(post, s[].mkEq(s[].mkApp("slen", @[m.getOrDefault("ys" & $i & ".0")], SInt),
+                                              m.getOrDefault("len" & $i & ".0"))),
+             "summary", "the contract of `" & rname & "` keeps the seq's length", n)
+    l.assume(q, post)
+    if not dest.cursorIsNil: l.assignValue(q, dest, Value(t: res))
+  for i in 0 ..< paths.len - 1: l.run(paths[i])
+  p = paths[^1]
 
 proc generateLeng*(file: string; checked: var seq[string]): Gen =
   ## The obligations of every routine of Leng module `file` that has a
@@ -1734,5 +1869,8 @@ proc generateLeng*(file: string; checked: var seq[string]): Gen =
       for k in kinds:
         if k != pkInt: ints = false
       if ints: l.verify(d, Contract(name: rname, kinds: kinds))
+  while l.pending.len > 0:
+    let (d, c) = l.pending.pop()
+    l.verify(d, c)
   checked = l.checked
   result = l.g

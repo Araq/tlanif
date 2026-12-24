@@ -58,6 +58,12 @@ free capacity. On exit it is folded back by walking the buffer.
   routine at a time. A scalar result is arbitrary.
 - A local whose address is taken (`add(a, …)` on a local `a`) lives in a
   stack slot, which is gone when its routine returns.
+- A contract marked `(summary)` stands for its routine at call sites
+  (`resize`, `recalcCap`, `memSizeInBytes`). The routine is proven against
+  it in the same run, whether it is an instance of the module or a routine
+  of `std/system`. Without summaries the forks of the helpers multiply:
+  `examples/leng/hooks.nim` needed 10 GB and did not finish. It now takes
+  0.2 s.
 - The allocator (`alloc`, `realloc`, `dealloc`, `allocatedSize`,
   `oomHandler`) has trusted contracts. It is recognized only as
   `std/system`'s, which the module's `.s.nif` names.

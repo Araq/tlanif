@@ -626,6 +626,15 @@ Slice 3 has started: loops that fill memory, with `@` as the first instance.
   that possible. A call into another module (not `std/system`) that is
   given only scalars, constants and globals is opaque, by a frame rule. A
   local whose address is taken lives in a stack slot.
+- **Summaries.** Inlining every call makes the paths multiply: `setLen`,
+  `=dup` and `add` together reach `resize`, `recalcCap` and
+  `memSizeInBytes`, and each of these forks two to three ways per `keepovf`
+  and `realloc`. Contracts marked `(summary)` stand for these routines at
+  call sites, and each routine is proven against its contract in the same
+  run. The spec gained `capN`/`capyN`, a seq's block size before and after,
+  and `(keeps lenN)`. Merging paths where `ite` branches join was tried
+  first. It moves the cost into the engine, whose case splits then explode,
+  and it hides block addresses behind merged variables.
 - **Arithmetic wraps.** `+` on `int` is `wrap64(exact)` and equals `exact`
   when it fits. Before this, every operation owed the obligation that it
   fits, which is false for `n + 1` in user code and true only in practice
