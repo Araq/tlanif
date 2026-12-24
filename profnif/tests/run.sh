@@ -260,7 +260,7 @@ if "$NIMONY" c --nimcache:"$WORK/nc-seqs" examples/leng/seqs.nim > "$WORK/seqs.l
   lgsuffix=$(basename "${b%.build.nif}")
   lgfile="$WORK/nc-seqs/c/$lgsuffix/$lgsuffix.c.nif"
   if bin/profnif "$lgfile" --out:"$WORK/lg" > "$WORK/lg.log" 2>&1 &&
-      grep -q "^profnif: leng: 6 routines" "$WORK/lg.log" &&
+      grep -q "^profnif: leng: 8 routines" "$WORK/lg.log" &&
       bin/profcheck "$lgfile" "$WORK/lg.cert.nif" > "$WORK/lgc.log" 2>&1; then
     echo "ok   leng: $(grep "obligations proved" "$WORK/lg.log" | sed "s/^profnif: //"), checked"
   else
@@ -304,6 +304,10 @@ if "$NIMONY" c --nimcache:"$WORK/nc-seqs" examples/leng/seqs.nim > "$WORK/seqs.l
   lgmutant shifted 's/(\(at\@2 a\.\d+.*?\(i 64\))0\@/${1}1\@/s' 'the index is within the array'
   lgmutant bound 's/(\(lt (i\.\d+)~2.*?\(i 64\))2\@(.*?\(lt \2~2.*?\(i 64\))2\@/${1}3\@${3}3\@/s' 'the index is within the array'
   lgmutant stride 's/(\(at\@2 a\.\d+.*?i\.\d+\@4 )1\)\)\)/${1}2)))/s' 'counting up by one'
+  # the user's routines, under no contract: what they give another module,
+  # what they free
+  lgmutant ownedarg 's/(:fill\..*?\(call\S* write\.2\.syn1lfpjv stdout\.0\.syn1lfpjv[^\s)]*) `x\.\d+[^\s)]*/$1 (dot a.1 data.0 0)/s' 'given only scalars, constants and globals'
+  lgmutant userleak 's/(:fill\..*?)dealloc\.1\.sysvq0asl/${1}allocatedSize.0.sysvq0asl/s' 'frees all the memory it owns'
 else
   fail "examples/leng/seqs.nim does not compile"
 fi

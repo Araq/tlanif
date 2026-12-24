@@ -204,19 +204,6 @@ proc injected(t: var TvDup; n: Cursor): bool =
   else:
     result = false
 
-proc show*(n: Cursor): string =
-  if n.cursorIsNil: return "<nothing>"
-  result = toString(n).replace("\n", " ")
-  var r = ""
-  var skipInfo = false
-  for c in result:
-    if c in {'@', '~'}: skipInfo = true
-    elif skipInfo and c in {' ', ')', '('}: skipInfo = false
-    if not skipInfo: r.add c
-  result = r
-  while "  " in result: result = result.replace("  ", " ")
-  if result.len > 300: result = result.substr(0, 299) & "…"
-
 proc movedArg(t: TvDup; n: Cursor): SymId =
   ## `=wasMoved(haddr x)` -> x
   result = NoSym
@@ -415,11 +402,17 @@ proc collectLocals(acc: var HashSet[SymId]; n: Cursor) =
         acc.incl kid(x, 0).symId
       collectLocals(acc, x)
 
-proc onlyCounts(t: var TvDup; n, loop: Cursor; exit: SymId; locals: HashSet[SymId];
+proc collectLabels(acc: var HashSet[SymId]; n: Cursor) =
+  ## The labels `n` declares: the exits of the loops in it.
+  for x in kids(n):
+    if x.isTag("lab") and kid(x, 0).kind == SymbolDef: acc.incl kid(x, 0).symId
+    elif x.kind == TagLit: collectLabels(acc, x)
+
+proc onlyCounts(t: var TvDup; n, loop: Cursor; exits, locals: HashSet[SymId];
                 hooks: var int): bool =
   ## Is the effect of `n` invisible outside of `loop`, once its trivial hooks
   ## are gone? It may assign locals that nothing outside of the loop uses, and
-  ## jump only to `exit`.
+  ## jump only to `exits`: the loop's own exit and those of the loops in it.
   result = true
   if n.kind == TagLit:
     if droppable(n):
@@ -430,16 +423,16 @@ proc onlyCounts(t: var TvDup; n, loop: Cursor; exit: SymId; locals: HashSet[SymI
       let x = kid(n, 0)
       result = x.kind == Symbol and x.symId in locals and
         uses(t.inRoutine, x.symId) == uses(loop, x.symId) and
-        t.onlyCounts(kid(n, 1), loop, exit, locals, hooks)
+        t.onlyCounts(kid(n, 1), loop, exits, locals, hooks)
     elif n.isTag("jmp"):
-      result = kid(n, 0).kind == Symbol and kid(n, 0).symId == exit
+      result = kid(n, 0).kind == Symbol and kid(n, 0).symId in exits
     else:
       const counting = ["scope", "stmts", "continue", "var", "let", "lab", "ite", "loop",
         "le", "lt", "eq", "neq", "not", "add", "sub", "mul", "par", "suf", "conv",
         "hconv", "dot", "deref", "hderef", "true", "false", "i", "u", "c", "f", "bool"]
       result = tag(n) in counting
       for x in kids(n):
-        if result: result = t.onlyCounts(x, loop, exit, locals, hooks)
+        if result: result = t.onlyCounts(x, loop, exits, locals, hooks)
 
 proc deadHookLoop(t: var TvDup; loop, after: Cursor): bool =
   ## `while i < s.len: =destroy(s[i]); inc i` exists to run the hook. When that
@@ -452,9 +445,12 @@ proc deadHookLoop(t: var TvDup; loop, after: Cursor): bool =
       not t.inRoutine.cursorIsNil:
     var locals = initHashSet[SymId]()
     collectLocals(locals, t.inRoutine)
+    var exits = initHashSet[SymId]()
+    exits.incl kid(after, 0).symId
+    collectLabels(exits, loop)
     var hooks = 0
     let before = (t.dropped, t.tracesDropped)
-    result = t.onlyCounts(loop, loop, kid(after, 0).symId, locals, hooks) and hooks > 0
+    result = t.onlyCounts(loop, loop, exits, locals, hooks) and hooks > 0
     if result:
       inc t.loopsDropped
     else:

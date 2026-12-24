@@ -5,6 +5,10 @@
  (decl swapped.0 (params (seqof (zint)) (zint) (zint)) (seqof (zint)))
  (decl snil.0 (params) (seqof (zint)))
  (decl sadd.0 (params (seqof (zint)) (zint)) (seqof (zint)))
+ (decl wrap8.0 (params (zint)) (zint))
+ (decl wrap16.0 (params (zint)) (zint))
+ (decl wrap32.0 (params (zint)) (zint))
+ (decl wrap64.0 (params (zint)) (zint))
  (alias "Nimony.SortedRange" sortedRange.0)
  (alias "Nimony.LeRanges" leRanges.0)
  (alias "Nimony.Perm" perm)
@@ -27,6 +31,38 @@
      (eq (zint) (sat (supd s.0 i.0 v.0) j.0) v.0))
     (implies (not (and (eq (zint) i.0 j.0) (le (zint) 0 i.0) (lt (zint) i.0 (slen s.0))))
      (eq (zint) (sat (supd s.0 i.0 v.0) j.0) (sat s.0 j.0))))))
+
+ (axiom :wrap8_id.0
+  (forall (binder :x.0 (zint)) (trigger (app wrap8.0 x.0))
+   (implies (and (le (zint) -128 x.0) (le (zint) x.0 127))
+    (eq (zint) (app wrap8.0 x.0) x.0))))
+
+ (axiom :wrap8_range.0
+  (forall (binder :x.0 (zint)) (trigger (app wrap8.0 x.0))
+   (and (le (zint) -128 (app wrap8.0 x.0)) (le (zint) (app wrap8.0 x.0) 127))))
+
+ (axiom :wrap16_id.0
+  (forall (binder :x.0 (zint)) (trigger (app wrap16.0 x.0))
+   (implies (and (le (zint) -32768 x.0) (le (zint) x.0 32767))
+    (eq (zint) (app wrap16.0 x.0) x.0))))
+
+ (axiom :wrap16_range.0
+  (forall (binder :x.0 (zint)) (trigger (app wrap16.0 x.0))
+   (and (le (zint) -32768 (app wrap16.0 x.0)) (le (zint) (app wrap16.0 x.0) 32767))))
+
+ (axiom :wrap32_id.0
+  (forall (binder :x.0 (zint)) (trigger (app wrap32.0 x.0))
+   (implies (and (le (zint) -2147483648 x.0) (le (zint) x.0 2147483647))
+    (eq (zint) (app wrap32.0 x.0) x.0))))
+
+ (axiom :wrap32_range.0
+  (forall (binder :x.0 (zint)) (trigger (app wrap32.0 x.0))
+   (and (le (zint) -2147483648 (app wrap32.0 x.0)) (le (zint) (app wrap32.0 x.0) 2147483647))))
+
+ (axiom :wrap64_id.0
+  (forall (binder :x.0 (zint)) (trigger (app wrap64.0 x.0))
+   (implies (and (le (zint) -72057594037927936 x.0) (le (zint) x.0 72057594037927936))
+    (eq (zint) (app wrap64.0 x.0) x.0))))
 
  (axiom :len_nil.0
   (eq (zint) (slen (app snil.0)) 0))

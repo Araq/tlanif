@@ -621,6 +621,15 @@ Slice 3 has started: loops that fill memory, with `@` as the first instance.
 - **Most hooks have no instance of their own.** nimony inlines `=dup`,
   `=copy`, `setLen`, `shrink`, `newSeq` and `newSeqOf` into their callers,
   so these can only be checked inside the routines that use them.
+- **Whole routines.** The module's own routines that take only `int`s are
+  checked under no contract: memory safety and no leaks. Two things make
+  that possible. A call into another module (not `std/system`) that is
+  given only scalars, constants and globals is opaque, by a frame rule. A
+  local whose address is taken lives in a stack slot.
+- **Arithmetic wraps.** `+` on `int` is `wrap64(exact)` and equals `exact`
+  when it fits. Before this, every operation owed the obligation that it
+  fits, which is false for `n + 1` in user code and true only in practice
+  for the library's lengths.
 
 **M5: bits.** SAT + bit-blasting with DRAT certificates. `cast`, shifts,
 masks, fixed-width overflow behaviour.

@@ -1,6 +1,8 @@
 # The Leng instances of `seq[int]`'s primitives, proven against the seq spec
 # by `profnif` on the `.c.nif` file: `len`, `[]`, `[]=` and `add` through the
-# global, `=destroy` through the local of `work`, `@` in `fill`.
+# global, `=destroy` through the local of `work`, `@` in `fill`. `work` and
+# `fill` themselves are checked whole, under no contract: memory safe, no
+# leaks, with the hooks nimony inlines into them and `echo` as opaque calls.
 import std/syncio
 
 var s: seq[int] = @[]

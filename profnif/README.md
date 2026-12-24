@@ -46,8 +46,18 @@ symbolic heap. On entry a `seq` is unfolded into its representation: no
 buffer, or an allocation holding the initialized elements followed by raw
 free capacity. On exit it is folded back by walking the buffer.
 
+- The module's own routines that take only `int`s are checked under no
+  contract: they must be memory safe and must not leak (`work`, `fill`).
+  That covers the hooks nimony inlines into them.
 - Calls are inlined from the Leng of the module that defines them, which
-  lengcgen writes next to the main one (`recalcCap`, `seqFenceExit`).
+  lengcgen writes next to the main one (`recalcCap`, `seqFenceExit`). A
+  call into a module other than `std/system` that is given only scalars,
+  constants and globals is opaque (`echo` becomes syncio's `write`). Such
+  a callee cannot reach the memory the caller owns. That relies on every
+  routine respecting ownership, which is what these checks establish one
+  routine at a time. A scalar result is arbitrary.
+- A local whose address is taken (`add(a, …)` on a local `a`) lives in a
+  stack slot, which is gone when its routine returns.
 - The allocator (`alloc`, `realloc`, `dealloc`, `allocatedSize`,
   `oomHandler`) has trusted contracts. It is recognized only as
   `std/system`'s, which the module's `.s.nif` names.
@@ -60,9 +70,11 @@ free capacity. On exit it is folded back by walking the buffer.
   obligation: on entry, and after one run of the body from an arbitrary
   state that satisfies it. A wrong choice can only make a proof fail.
 
-64-bit values are kept within 2^56, and literals beyond that are abstract.
-That leaves the int64 proof arithmetic room to scale bounds by element
-sizes.
+Arithmetic wraps around, as nimony's does: a result is `wrapN(exact)`, and
+the prelude says that this is `exact` when it fits. So only a proof that
+needs the exact value has to show that it fits. 64-bit values count as
+fitting within 2^56, and literals beyond that are abstract. That leaves the
+int64 proof arithmetic room to scale bounds by element sizes.
 
 ```
 nimony c --nimcache:nc examples/leng/seqs.nim

@@ -105,6 +105,19 @@ proc infoStr*(c: Cursor): string =
   else:
     result = ""
 
+proc show*(n: Cursor): string =
+  if n.cursorIsNil: return "<nothing>"
+  result = toString(n).replace("\n", " ")
+  var r = ""
+  var skipInfo = false
+  for c in result:
+    if c in {'@', '~'}: skipInfo = true
+    elif skipInfo and c in {' ', ')', '('}: skipInfo = false
+    if not skipInfo: r.add c
+  result = r
+  while "  " in result: result = result.replace("  ", " ")
+  if result.len > 300: result = result.substr(0, 299) & "…"
+
 # ------------------------------------------------------------ declarations
 
 proc asRoutine*(c: Cursor): Routine =

@@ -54,11 +54,22 @@
 ## - `allocatedSize(p)`: the block's size;
 ## - `oomHandler(n)` returns and does not touch the routine's memory.
 ##
-## A call to `panic` ends the path: the program stops.
+## A call to `panic` ends the path: the program stops. A call into another
+## module that is given only scalars, constants and globals is opaque: it
+## cannot reach the memory the routine owns (that every routine respects
+## ownership is what these checks establish, one at a time), and a scalar
+## result is arbitrary. A local whose address is taken lives in a stack
+## slot, which is gone when its routine returns.
 ##
-## **Integers** are mathematical; every arithmetic operation owes an
-## obligation that its result fits its type, so machine arithmetic, wrapping
-## or not, agrees. A 64-bit result must stay within 2^56 (see `Big`).
+## **Routines.** Those with a contract in the spec, and the module's own
+## routines that take only `int`s, under no contract: memory safety and no
+## leaks.
+##
+## **Integers** are mathematical. Arithmetic wraps around: a result is
+## `wrapN(exact)`, which the prelude says is `exact` when that fits the type
+## and a value of the type otherwise, so a proof that needs the exact value
+## has to show that it fits. For 64 bits "fits" means within 2^56 (see
+## `Big`), and `wrap64` says nothing about values beyond it.
 ## `keepovf` sets the overflow flag only when its result leaves that range,
 ## and keeps the exact result when the flag is clear. `div` and `shr` by a
 ## constant are floor division, with an obligation that the operand is not
@@ -123,6 +134,8 @@ type
     env: Table[SymId, Value]
     defined: HashSet[SymId]
     types: Table[SymId, Cursor]
+    boxes: Table[SymId, Term]
+    taken: HashSet[SymId]
 
   LoopInv = object
     ## What a loop body must re-establish at `continue`.
@@ -139,6 +152,8 @@ type
     env: Table[SymId, Value]
     defined: HashSet[SymId]
     types: Table[SymId, Cursor]
+    boxes: Table[SymId, Term]       ## locals in memory: their stack slots
+    taken: HashSet[SymId]           ## the routine's locals whose address it takes
     heap: seq[Chunk]
     hyps: seq[Term]
     frames: seq[Frame]
@@ -184,9 +199,11 @@ type
     huge: Table[int64, Term]       ## literals beyond `Big`, as variables
     globals: Table[string, Term]   ## the addresses of globals
     sysSuffix: string              ## `std/system`'s module suffix
+    mainSuffix: string             ## the main module's suffix
+    opaque*: int                   ## calls into other modules taken as opaque
 
 proc failL(msg: string; n: Cursor) {.noreturn.} =
-  fatal "leng: " & msg & " " & infoStr(n)
+  fatal "leng: " & msg & ": " & (let i = infoStr(n); if i.len > 0: i else: show(n))
 
 # ---------------------------------------------------------------- modules
 
@@ -541,6 +558,8 @@ proc addrOf(l: var Lg; p: var Path; n: Cursor): Term =
   ## The address of lvalue `n` in memory. A global's is some address other
   ## than nil: the routine does not own its memory, so all it can do with it
   ## is pass it on.
+  if n.kind == Symbol and p.boxes.hasKey(n.symId):
+    return p.boxes.getOrDefault(n.symId)
   if n.kind == Symbol and not p.types.hasKey(n.symId):
     let name = l.g.p.symName(n.symId)
     result = l.globals.getOrDefault(name, NoTerm)
@@ -563,7 +582,7 @@ proc addrOf(l: var Lg; p: var Path; n: Cursor): Term =
 proc inMemory(l: Lg; p: Path; n: Cursor): bool =
   ## Is lvalue `n` in memory (rather than a local)?
   case n.kind
-  of Symbol: result = false
+  of Symbol: result = p.boxes.hasKey(n.symId)
   of TagLit:
     case tag(n)
     of "deref", "pat": result = true
@@ -592,20 +611,23 @@ proc binop(l: var Lg; op: string; a, b: Term; wrapped: var bool): Term =
   s[].overflow = before
 
 proc arith(l: var Lg; p: var Path; n: Cursor): Term =
-  ## `(op T a b)` with its obligation that the result fits `T`.
+  ## `(op T a b)` wraps around: its result is the exact one when that fits
+  ## `T` (within `Big`), else some value of `T`.
+  let s = addr l.g.s
   let lt = l.layout(kid(n, 0))
   let a = l.ev(p, kid(n, 1))
   let b = if tag(n) == "neg": a else: l.ev(p, kid(n, 2))
   var wrapped = false
   let r = l.binop(tag(n), a, b, wrapped)
   if wrapped:
-    l.vc(p, l.g.s.mkFalse(), "overflow", "no overflow in " & tag(n), n)
     result = l.fresh("r", SInt)
-  else:
-    let g = l.rangeGoal(r, lt)
-    if l.g.s.op(g) != TTrue:
-      l.vc(p, g, "overflow", "no overflow in " & tag(n), n)
+    if lt.bits < 64: l.assume(p, l.rangeGoal(result, lt))
+  elif s[].op(l.rangeGoal(r, lt)) == TTrue:
     result = r
+  else:
+    # `wrapN(x) = x` when `x` fits, see the prelude
+    let bits = if lt.bits <= 8: 8 elif lt.bits <= 16: 16 elif lt.bits <= 32: 32 else: 64
+    result = s[].mkApp("wrap" & $bits & ".0", @[r], SInt)
 
 proc floorDiv(l: var Lg; p: var Path; x: Term; k: int64; n: Cursor): Term =
   ## `x div k` for a constant `k > 0` and `x >= 0` (an obligation).
@@ -636,9 +658,12 @@ proc ev(l: var Lg; p: var Path; n: Cursor): Term =
     result = l.literal(p, int64(n.uintVal))
   of CharLit: result = s[].mkInt(int64(ord(n.charLit)))
   of Symbol:
-    let v = l.local(p, n.symId, n)
-    if v.t == NoTerm: failL "an object used as a scalar", n
-    result = v.t
+    if p.boxes.hasKey(n.symId):
+      result = l.load(p, p.boxes.getOrDefault(n.symId), l.layout(l.typeOf(p, n)), n)
+    else:
+      let v = l.local(p, n.symId, n)
+      if v.t == NoTerm: failL "an object used as a scalar", n
+      result = v.t
   of TagLit:
     case tag(n)
     of "suf": result = l.ev(p, kid(n, 0))
@@ -719,7 +744,12 @@ proc evObj(l: var Lg; p: var Path; n: Cursor): Value =
   result = Value(t: NoTerm)
   case n.kind
   of Symbol:
-    result = l.local(p, n.symId, n)
+    if p.boxes.hasKey(n.symId):
+      let a = p.boxes.getOrDefault(n.symId)
+      for (f, off, ft) in l.layout(l.typeOf(p, n)).fields:
+        result.fields[f] = l.load(p, l.g.s.mkAdd(a, l.g.s.mkInt(off)), l.layout(ft), n)
+    else:
+      result = l.local(p, n.symId, n)
   of TagLit:
     case tag(n)
     of "oconstr":
@@ -745,10 +775,46 @@ proc setLocal(p: var Path; s: SymId; v: Value) =
   p.env[s] = v
   p.defined.incl s
 
+proc storeValue(l: var Lg; p: var Path; a: Term; t: Cursor; v: Value; n: Cursor) =
+  ## Value `v` of type `t` into memory at `a`.
+  if l.isObjType(t):
+    for (f, off, ft) in l.layout(t).fields:
+      l.store(p, l.g.s.mkAdd(a, l.g.s.mkInt(off)), l.layout(ft), v.fields.getOrDefault(f), n)
+  else:
+    l.store(p, a, l.layout(t), v.t, n)
+
+proc collectTaken(n: Cursor; acc: var HashSet[SymId]) =
+  ## The locals whose address `n` takes.
+  if n.kind == TagLit:
+    if (n.isTag("haddr") or n.isTag("addr")) and kid(n, 0).kind == Symbol:
+      acc.incl kid(n, 0).symId
+    for k in kids(n): collectTaken(k, acc)
+
+proc box(l: var Lg; p: var Path; s: SymId) =
+  ## A stack slot for local `s`, nothing written into it yet.
+  let a = l.fresh("stack", SInt)
+  l.assume(p, l.g.s.mkLt(l.g.s.mkInt(0), a))
+  p.heap.add Chunk(kind: ckRaw, base: a,
+                   len: l.g.s.mkInt(l.layout(p.types.getOrDefault(s)).size))
+  p.boxes[s] = a
+
+proc unboxAll(l: var Lg; p: var Path) =
+  ## The routine returns: its stack slots are gone, with what they hold.
+  var rest: seq[Chunk] = @[]
+  for c in p.heap:
+    var mine = false
+    for _, a in p.boxes:
+      if c.base == a or l.inBlock(c, a): mine = true
+    if not mine: rest.add c
+  p.heap = rest
+  p.boxes = initTable[SymId, Term]()
+
 proc assignValue(l: var Lg; p: var Path; lhs: Cursor; v: Value) =
   ## `lhs = v` for a value already computed.
   let t = l.typeOf(p, lhs)
-  if l.isObjType(t):
+  if lhs.kind == Symbol and p.boxes.hasKey(lhs.symId):
+    l.storeValue(p, p.boxes.getOrDefault(lhs.symId), t, v, lhs)
+  elif l.isObjType(t):
     if lhs.isSym:
       p.setLocal(lhs.symId, v)
     else:
@@ -794,6 +860,9 @@ proc returnFrom(l: var Lg; p: var Path; res: Value; n: Cursor) =
   else:
     let f = p.frames[i]
     p.frames.setLen i
+    l.unboxAll(p)
+    p.boxes = f.boxes
+    p.taken = f.taken
     p.env = f.env
     p.defined = f.defined
     p.types = f.types
@@ -818,6 +887,63 @@ proc newBlock(l: var Lg; p: var Path; size: Term): Term =
 
 proc isSystem(l: Lg; f: Cursor): bool =
   result = f.kind == Symbol and moduleOfName(l.g.p.symName(f.symId)) == l.sysSuffix
+
+proc isForeign(l: Lg; f: Cursor): bool =
+  ## A routine of a module other than the main one and `std/system`.
+  result = false
+  if f.kind == Symbol:
+    let m = moduleOfName(l.g.p.symName(f.symId))
+    result = m.len > 0 and m != l.mainSuffix and m != l.sysSuffix
+
+proc isScalar(t: Cursor): bool =
+  t.isTag("i") or t.isTag("u") or t.isTag("c") or t.isTag("f") or t.isTag("bool")
+
+proc isConstant(n: Cursor): bool =
+  ## A literal, or an object or array built only from literals (a short
+  ## string literal is `(oconstr string (kv bytes 8193u) (kv more nil))`).
+  case n.kind
+  of IntLit, UIntLit, CharLit, FloatLit, StrLit: result = true
+  of TagLit:
+    case tag(n)
+    of "nil", "true", "false": result = true
+    of "suf": result = isConstant(kid(n, 0))
+    of "conv", "cast": result = isConstant(kid(n, 1))
+    of "kv": result = isConstant(kid(n, 1))
+    of "oconstr", "aconstr":
+      result = true
+      let k = kids(n)
+      for i in 1 ..< k.len:
+        if not isConstant(k[i]): result = false
+    else: result = false
+  else: result = false
+
+proc opaqueCall(l: var Lg; p: var Path; n, dest: Cursor) =
+  ## A routine of another module that is given only scalars, constants and
+  ## globals: it
+  ## cannot reach the memory this one owns, which is not reachable from a
+  ## global either (the routine cannot write to a global's memory). A scalar
+  ## result is arbitrary.
+  let k = kids(n)
+  for i in 1 ..< k.len:
+    let a = k[i]
+    if p.done: discard
+    elif isConstant(a): discard
+    elif a.kind == Symbol and not p.types.hasKey(a.symId): discard  # a global, passed on
+    elif isScalar(l.typeOf(p, a)): discard l.ev(p, a)
+    else:
+      l.stop(p, "the routine of another module is given only scalars, constants and globals", a)
+  if not p.done:
+    inc l.opaque
+    if not dest.cursorIsNil:
+      let t = l.typeOf(p, dest)
+      if not isScalar(t):
+        l.stop(p, "the routine of another module returns a scalar", n)
+      else:
+        let x = l.fresh("r", if t.isTag("bool"): SBool else: SInt)
+        if t.isTag("i") or t.isTag("u"):
+          let lt = l.layout(t)
+          if lt.bits < 64: l.assume(p, l.rangeGoal(x, lt))
+        l.assignValue(p, dest, Value(t: x))
 
 proc call(l: var Lg; p: var Path; n: Cursor; dest: Cursor) =
   ## `dest = n` or the statement `n`, `n` a call.
@@ -900,6 +1026,8 @@ proc call(l: var Lg; p: var Path; n: Cursor; dest: Cursor) =
       l.assume(p, s[].mkEq(s[].mkApp("slen", @[elems], SInt), count))
     p.heap.add Chunk(kind: ckRaw, base: s[].mkAdd(b, used), len: s[].mkSub(blkLen, used))
     if not dest.cursorIsNil: l.assignValue(p, dest, Value(t: b))
+  elif l.isForeign(f):
+    l.opaqueCall(p, n, dest)
   else:
     let decl = if f.kind == Symbol: l.findProc(f.symId) else: default(Cursor)
     if decl.cursorIsNil:
@@ -916,14 +1044,22 @@ proc call(l: var Lg; p: var Path; n: Cursor; dest: Cursor) =
     for i in 0 ..< params.len:
       vals.add l.evAny(p, kids(params[i])[2], k[i + 1])
     if p.done: return
-    p.frames.add Frame(call: true, dest: dest, env: p.env, defined: p.defined, types: p.types)
+    p.frames.add Frame(call: true, dest: dest, env: p.env, defined: p.defined, types: p.types,
+                       boxes: p.boxes, taken: p.taken)
     p.env = initTable[SymId, Value]()
     p.defined = initHashSet[SymId]()
     p.types = initTable[SymId, Cursor]()
+    p.boxes = initTable[SymId, Term]()
+    p.taken = initHashSet[SymId]()
+    collectTaken(dk[4], p.taken)
     for i in 0 ..< params.len:
       let ps = kids(params[i])[0].symId
       p.types[ps] = kids(params[i])[2]
-      p.setLocal(ps, vals[i])
+      if ps in p.taken:
+        l.box(p, ps)
+        l.storeValue(p, p.boxes.getOrDefault(ps), p.types.getOrDefault(ps), vals[i], n)
+      else:
+        p.setLocal(ps, vals[i])
     p.frames.add Frame(list: dk[4], idx: 0)
 
 proc keepovf(l: var Lg; p: var Path; n: Cursor) =
@@ -1230,6 +1366,7 @@ proc exec(l: var Lg; p: var Path; n: Cursor) =
     let s = k[0].symId
     p.types[s] = k[2]
     p.defined.excl s
+    if s in p.taken: l.box(p, s)
     if k.len > 3 and k[3].isTag("call"):
       l.call(p, k[3], k[0])
     elif k.len > 3 and not k[3].isDot:
@@ -1383,6 +1520,7 @@ proc exitPath(l: var Lg; p: var Path; res: Value; n: Cursor) =
   ## Fold the representations back, check that nothing leaked and that the
   ## postcondition holds.
   let s = addr l.g.s
+  l.unboxAll(p)
   var m = l.binding
   let sps = l.seqParams
   for sp in sps:
@@ -1521,9 +1659,16 @@ proc verify(l: var Lg; decl: Cursor; c: Contract) =
     let pre = s[].subst(s[].parseTerm(c.requires, l.specScope), l.binding)
     for q in paths.mitems: l.assume(q, pre)
   for q in paths.mitems:
+    collectTaken(k[4], q.taken)
     q.frames.add Frame(list: k[4], idx: 0)
     l.run(q)
   l.checked.add l.routine
+
+proc isUserRoutine(l: Lg; s: SymId): bool =
+  ## One of the main module's own routines: not an instance of a generic one
+  ## (`add.0.I8fahwb.`), not the module's initialization (`` `main.0. ``).
+  let name = l.g.p.symName(s)
+  result = name.len > 0 and name[0] != '`' and name.split('.').len == 3
 
 proc loadSpec(l: var Lg) =
   l.specBuf = parseFromBuffer(SpecText, "seqspec")
@@ -1548,7 +1693,8 @@ proc loadSpec(l: var Lg) =
 
 proc generateLeng*(file: string; checked: var seq[string]): Gen =
   ## The obligations of every routine of Leng module `file` that has a
-  ## contract in the spec.
+  ## contract in the spec, and of the module's own routines that take only
+  ## `int`s: they must be memory safe and must not leak, under no contract.
   var l = Lg(g: Gen(p: Program(pool: newPool(), tags: newTagPool())))
   l.g.s.loadPrelude(l.g.th, PreludeText)
   l.dir = parentDir(file)
@@ -1564,6 +1710,7 @@ proc generateLeng*(file: string; checked: var seq[string]): Gen =
   let sfile = parentDir(parentDir(l.dir)) / (name & ".s.nif")
   if not fileExists(sfile): fatal "leng: cannot find " & sfile & " to know `std/system`"
   l.sysSuffix = openProgram(sfile, @[]).systemSuffix
+  l.mainSuffix = name
   if l.sysSuffix.len == 0: fatal "leng: " & sfile & " does not import `std/system`"
   var mine: seq[Cursor] = @[]
   for d in kids(root):
@@ -1573,13 +1720,19 @@ proc generateLeng*(file: string; checked: var seq[string]): Gen =
     var kinds: seq[ParamKind] = @[]
     for prm in kids(kid(d, 1)): kinds.add l.paramKind(kids(prm)[2])
     let cs = l.contracts
+    var found = false
     for c in cs:
-      if c.name == rname and c.kinds.len == kinds.len:
+      if not found and c.name == rname and c.kinds.len == kinds.len:
         var ok = true
         for j in 0 ..< kinds.len:
           if not matches(c.kinds[j], kinds[j]): ok = false
         if ok:
           l.verify(d, c)
-          break
+          found = true
+    if not found and l.isUserRoutine(kid(d, 0).symId):
+      var ints = true
+      for k in kinds:
+        if k != pkInt: ints = false
+      if ints: l.verify(d, Contract(name: rname, kinds: kinds))
   checked = l.checked
   result = l.g
