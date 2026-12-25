@@ -52,7 +52,12 @@
 ##   block's contiguous initialized prefix (which must fit into `n` bytes);
 ## - `dealloc(p)`: frees the block and everything in it;
 ## - `allocatedSize(p)`: the block's size;
-## - `oomHandler(n)` returns and does not touch the routine's memory.
+## - `oomHandler(n)` returns and does not touch the routine's memory. It
+##   reports the failure (nimony's sticky error slot, `threadOutOfMem`):
+##   the ghost flag `oom.0` of a contract is true when it ran during the
+##   call. A seq keeps what it had, or a fresh one is empty, only after
+##   that report. A summary's flag passes up to its caller; an opaque call
+##   does not set it (claiming less is sound).
 ##
 ## A call to `panic` ends the path: the program stops. A call into another
 ## module that is given only scalars, constants and globals is opaque: it
@@ -181,6 +186,8 @@ type
     frames: seq[Frame]
     ovf: Term                       ## the overflow flag, NoTerm before `keepovf`
     loopBody: bool                  ## checking a loop body: it ends at `continue`
+    oom: Term                       ## the out-of-memory handler ran (ghost);
+                                    ## NoTerm: it did not
     inv: LoopInv
     done: bool
 
@@ -1002,7 +1009,7 @@ proc call(l: var Lg; p: var Path; n: Cursor; dest: Cursor) =
   if sysCall and name == "panic":
     p.done = true   # the program stops
   elif sysCall and name == "oomHandler":
-    discard
+    p.oom = s[].mkTrue()   # the failure is reported: the sticky error slot
   elif sysCall and name == "allocatedSize":
     let i = allocAt(p, args[0])
     if i < 0: l.stop(p, "`allocatedSize` of a block the routine owns", n)
@@ -1576,6 +1583,7 @@ proc specScope(c: Contract; resultSort: Sort): Scope =
       result.bound["cap" & $i & ".0"] = SInt
       result.bound["capy" & $i & ".0"] = SInt
   result.bound["result.0"] = resultSort
+  result.bound["oom.0"] = SBool
 
 proc specScope(l: Lg): Scope = specScope(l.cur, l.resultSort)
 
@@ -1690,6 +1698,7 @@ proc exitPath(l: var Lg; p: var Path; res: Value; n: Cursor) =
     m["result.0"] = l.fold(p, res, n, cap)
   if p.heap.len > 0:
     l.vc(p, s[].mkFalse(), "leak", "the routine gives back or frees all the memory it owns", n)
+  m["oom.0"] = if p.oom == NoTerm: s[].mkFalse() else: p.oom
   if l.seqResult: discard
   elif res.t != NoTerm: m["result.0"] = res.t
   elif l.resultUsed: failL "only scalar and seq results are supported", n
@@ -1921,6 +1930,8 @@ proc byContract(l: var Lg; p: var Path; n, dest, decl: Cursor): bool =
     paths = next
   let res = l.fresh("r", rsort)
   m["result.0"] = res
+  let oom = l.fresh("oom", SBool)
+  m["oom.0"] = oom
   let post = if c.ensures.cursorIsNil: s[].mkTrue()
              else: s[].subst(s[].parseTerm(c.ensures, scope), m)
   for q in paths.mitems:
@@ -1930,6 +1941,7 @@ proc byContract(l: var Lg; p: var Path; n, dest, decl: Cursor): bool =
                                               m.getOrDefault("len" & $i & ".0"))),
              "summary", "the contract of `" & rname & "` keeps the seq's length", n)
     l.assume(q, post)
+    q.oom = if q.oom == NoTerm: oom else: s[].mkOr(q.oom, oom)
     if not dest.cursorIsNil: l.assignValue(q, dest, Value(t: res))
   for i in 0 ..< paths.len - 1: l.run(paths[i])
   p = paths[^1]

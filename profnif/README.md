@@ -73,6 +73,11 @@ free capacity. On exit it is folded back by walking the buffer.
 - The allocator (`alloc`, `realloc`, `dealloc`, `allocatedSize`,
   `oomHandler`) has trusted contracts. It is recognized only as
   `std/system`'s, which the module's `.s.nif` names.
+- Out of memory is recoverable in nimony, and it is reported: the handler
+  records it in a sticky error slot (`threadOutOfMem`). A contract's ghost
+  flag `oom` says that the handler ran during the call, so `add` may leave
+  its seq as it was, `@` may give an empty one and `resize` may refuse only
+  after reporting the failure.
 - Reading memory nothing wrote, touching memory the routine doesn't own,
   writing past a block, and leaks are all obligations that fail.
 - `keepovf`/`ovf` forks into paths with a constant flag; `div` and `shr` by

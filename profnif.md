@@ -655,9 +655,19 @@ Slice 3 has started: loops that fill memory, with `@` as the first instance.
   element count (`shrink`, a shorter `=copy`); the fold takes the prefix.
   Live blocks do not overlap and have addresses of their own. Without
   that, `dest.data == src.data` looked possible for two separate seqs.
-  The `noinc` mutant (`add` that writes the element but not the length)
-  is now a valid seq equal to the old one, which `add`'s contract allows,
-  so `overinc` replaces it.
+- **Out of memory is reported.** nimony's failure model
+  (`doc/internals/failure_modes.md`) makes `alloc` failure recoverable,
+  with the report in a sticky error slot: the handler adds to
+  `missingBytes`, `threadOutOfMem()` reads it. A seq keeps what it had and
+  a fresh one is empty, but only *after* that report. The contracts say so
+  with a ghost flag `oom` (the handler ran during the call):
+  `add` gives `sadd xs e`, or `xs` and `oom`; `@` gives `xs`, or the empty
+  seq and `oom`; `resize` returns true or `oom`. A summary passes its flag
+  up to the caller; an opaque call does not set it, which only claims
+  less. With truncation, `add` that writes the element but not the length
+  is a valid seq equal to the old one; the flag is what rejects it (the
+  `noinc` mutant), as it rejects an unreported failure (`silentadd`,
+  `silentat`, `silentresize`).
 
 **M5: bits.** SAT + bit-blasting with DRAT certificates. `cast`, shifts,
 masks, fixed-width overflow behaviour.

@@ -297,8 +297,13 @@ if "$NIMONY" c --nimcache:"$WORK/nc-seqs" examples/leng/seqs.nim > "$WORK/seqs.l
   lgmutant wrongval 's/(data\.0 0\)i\.\d+\S*\))elem\.(\d+)/${1}i.2/' 'the contract of `\[\]=` holds'
   lgmutant wrongidx 's/(data\.0 0\))i\.(\d+)(\S*\)elem\.)/${1}elem.3$3/' 'the element written is within its array'
   lgmutant wrongaddr 's/(\(haddr\S*\s*\(deref s\.\d+\)\)\)data\.0 0\))i\.\d+/${1}0/' 'the contract of `\[\]` holds'
-  # (`add` that writes the element but not the length is a valid seq equal
-  # to the old one, which `add`'s contract allows, as for out of memory)
+  # `add` that writes the element but not the length leaves a valid seq
+  # equal to the old one: allowed only after reporting out of memory
+  lgmutant noinc 's/(\(deref\S* `desugar\.0\))1\)/${1}0)/' 'the contract of `add` holds'
+  # a failure that is not reported: a seq may keep what it had, or come out
+  # empty, only after the out-of-memory handler ran
+  lgmutant silentadd 's/(:add\.0\.I\w+\..*?)\(call\S* oomHandler\.0\.sysvq0asl[^)]*\)/$1/s' 'the contract of `add` holds'
+  lgmutant silentat 's/(:\\40\.0\.Icox7x61\..*?)\(call\S* oomHandler\.0\.sysvq0asl[^)]*\)/$1/s' 'the contract of `@` holds'
   lgmutant overinc 's/(\(deref\S* `desugar\.0\))1\)/${1}2)/' 'the seq.s length is at most the number of its elements'
   lgmutant nodata 's/\(asgn\S*\s*\(dot\S*\s*\(deref\S* s\.\d+\S*\)data\.0 0\)p`h\.\d+\S*\)//' 'owns the memory it writes'
   lgmutant fullcap 's/\(lt (`x\.\d+)~B/(lt (add (i 64) $1 8)/' 'the write is within the block'
@@ -337,6 +342,7 @@ if "$NIMONY" c --nimcache:"$WORK/nc-hooks" examples/leng/hooks.nim > "$WORK/hook
   # `setLen` without its capacity check writes past the block; `resize`
   # claiming success when `realloc` failed breaks the summary its callers use
   lgmutant setlencap 's/(:grown\..*?)\(lt[^\s)]* `x`h\.\d+[^\s)]* newSize`h\.\d+[^\s)]*\)/${1}(false)/s' 'the write is within the block'
+  lgmutant silentresize 's/(:resize\..*?)\(call\S* oomHandler\.0\.sysvq0asl[^)]*\)/$1/s' 'the contract of `resize` holds'
   lgmutant resizelie 's/(:resize\..*?oomHandler.*?\(asgn\S* result\.\d+\s*\()false/${1}true/s' 'the contract of `resize` holds'
 else
   fail "examples/leng/hooks.nim does not compile"
