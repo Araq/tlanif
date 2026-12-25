@@ -414,8 +414,12 @@ proc closeByCong(e: var Engine; br: var Branch; s: var Store) =
   discard e.emit(br, s, s.mkFalse(), "(cong " & ps.join(" ") & ")", ps)
 
 proc litTruth(br: Branch; s: var Store; l: Term): int =
-  ## Like `CC.truth`, through connectives.
+  ## Like `CC.truth`, through connectives; a connective that is a fact (or
+  ## whose negation is) is decided, even when its parts are not.
   let n = s[l]
+  if n.op in {TAnd, TOr, TImplies}:
+    if br.byTerm.hasKey(l): return 1
+    if br.byTerm.hasKey(s.mkNot(l)): return -1
   case n.op
   of TAnd:
     result = 1

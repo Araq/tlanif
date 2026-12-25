@@ -642,6 +642,22 @@ Slice 3 has started: loops that fill memory, with `@` as the first instance.
   when it fits. Before this, every operation owed the obligation that it
   fits, which is false for `n + 1` in user code and true only in practice
   for the library's lengths.
+- **Loops that overwrite.** `=copy` over a seq with elements (`copyImpl`)
+  overwrites the elements both seqs have in place, then fills the rest.
+  When the counter starts where the elements stop, a loop fills; when that
+  is not the same term, the path forks on it, and elsewhere the loop
+  overwrites, with the invariant that the elements from `i` on are those on
+  entry. A local the loop's guard reads that the body recomputes from what
+  it does not change (`min(oldLen, len)`) keeps its value, checked at
+  `continue`. Loop bodies may call routines: the run of the body checks the
+  call, and `continue` that memory is unchanged.
+- **Truncation, disjoint blocks.** A seq's length may drop below its
+  element count (`shrink`, a shorter `=copy`); the fold takes the prefix.
+  Live blocks do not overlap and have addresses of their own. Without
+  that, `dest.data == src.data` looked possible for two separate seqs.
+  The `noinc` mutant (`add` that writes the element but not the length)
+  is now a valid seq equal to the old one, which `add`'s contract allows,
+  so `overinc` replaces it.
 
 **M5: bits.** SAT + bit-blasting with DRAT certificates. `cast`, shifts,
 masks, fixed-width overflow behaviour.

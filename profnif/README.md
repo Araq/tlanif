@@ -52,7 +52,9 @@ free capacity. On exit it is folded back by walking the buffer.
   nimony inlines into them. A borrowed `seq` goes back to the caller as it
   was, a `var seq` is the caller's object, a `sink seq` must be freed or
   passed on, and a `seq` result goes to the caller. Leng passes `sink` and
-  borrowed seqs alike: the `.s.nif` says which is which.
+  borrowed seqs alike: the `.s.nif` says which is which. Each parameter's
+  seq is taken to be separate from the others; a caller in the module that
+  passes one seq twice has the callee inlined and checked with the alias.
 - Calls are inlined from the Leng of the module that defines them, which
   lengcgen writes next to the main one (`recalcCap`, `seqFenceExit`). A
   call into a module other than `std/system` that is given only scalars,
@@ -75,10 +77,15 @@ free capacity. On exit it is folded back by walking the buffer.
   writing past a block, and leaks are all obligations that fail.
 - `keepovf`/`ovf` forks into paths with a constant flag; `div` and `shr` by
   a constant are floor division.
-- A `while` loop may compute locals and fill an array element by element
-  (`@`). lengvc chooses its invariant and checks it like any other
-  obligation: on entry, and after one run of the body from an arbitrary
-  state that satisfies it. A wrong choice can only make a proof fail.
+- A `while` loop may compute locals, calls included, and write an array
+  element by element: into the free memory after its elements (`@`), or
+  into its elements (`=copy`, `examples/leng/copies.nim`). lengvc chooses
+  its invariant and checks it like any other obligation: on entry, and
+  after one run of the body from an arbitrary state that satisfies it. A
+  wrong choice can only make a proof fail.
+- Blocks do not overlap, and each has an address of its own. A seq's
+  length may drop below the count of the elements in its buffer, as after
+  `shrink` or a shorter `=copy`; the elements beyond it are free capacity.
 
 Arithmetic wraps around, as nimony's does: a result is `wrapN(exact)`, and
 the prelude says that this is `exact` when it fits. So only a proof that

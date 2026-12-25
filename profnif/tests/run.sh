@@ -297,7 +297,9 @@ if "$NIMONY" c --nimcache:"$WORK/nc-seqs" examples/leng/seqs.nim > "$WORK/seqs.l
   lgmutant wrongval 's/(data\.0 0\)i\.\d+\S*\))elem\.(\d+)/${1}i.2/' 'the contract of `\[\]=` holds'
   lgmutant wrongidx 's/(data\.0 0\))i\.(\d+)(\S*\)elem\.)/${1}elem.3$3/' 'the element written is within its array'
   lgmutant wrongaddr 's/(\(haddr\S*\s*\(deref s\.\d+\)\)\)data\.0 0\))i\.\d+/${1}0/' 'the contract of `\[\]` holds'
-  lgmutant noinc 's/(\(deref\S* `desugar\.0\))1\)/${1}0)/' 'the seq.s length is the number of its elements'
+  # (`add` that writes the element but not the length is a valid seq equal
+  # to the old one, which `add`'s contract allows, as for out of memory)
+  lgmutant overinc 's/(\(deref\S* `desugar\.0\))1\)/${1}2)/' 'the seq.s length is at most the number of its elements'
   lgmutant nodata 's/\(asgn\S*\s*\(dot\S*\s*\(deref\S* s\.\d+\S*\)data\.0 0\)p`h\.\d+\S*\)//' 'owns the memory it writes'
   lgmutant fullcap 's/\(lt (`x\.\d+)~B/(lt (add (i 64) $1 8)/' 'the write is within the block'
   lgmutant elemidx 's/(data\.0 0\))L\.0(\S*\)elem\.)/${1}elem.2$2/' 'the element written is within its array'
@@ -361,6 +363,29 @@ if "$NIMONY" c --nimcache:"$WORK/nc-params" examples/leng/params.nim > "$WORK/pa
   lgmutant notsink '' 'a seq without a buffer is empty' 's/(:consume\..*?)\(sink (seq\.0\.\S+?)\)/$1$2/s'
 else
   fail "examples/leng/params.nim does not compile"
+fi
+
+# M4: `=copy` over a seq with elements: loops that overwrite them in place
+if "$NIMONY" c --nimcache:"$WORK/nc-copies" examples/leng/copies.nim > "$WORK/copies.log" 2>&1; then
+  lgnc="$WORK/nc-copies"
+  b=$(ls "$lgnc"/*.build.nif | head -1)
+  lgsuffix=$(basename "${b%.build.nif}")
+  lgfile="$lgnc/c/$lgsuffix/$lgsuffix.c.nif"
+  if bin/profnif "$lgfile" --out:"$WORK/cp" > "$WORK/cp.log" 2>&1 &&
+      grep -q "^profnif: leng: 8 routines" "$WORK/cp.log" &&
+      bin/profcheck "$lgfile" "$WORK/cp.cert.nif" > "$WORK/cpc.log" 2>&1; then
+    echo "ok   leng copies: $(grep "obligations proved" "$WORK/cp.log" | sed "s/^profnif: //"), checked"
+  else
+    fail "leng proofs of examples/leng/copies.nim:"
+    cat "$WORK/cp.log" "$WORK/cpc.log"
+  fi
+  # overwriting up to the longer length; keeping the block `realloc` freed;
+  # filling from the free memory being filled instead of from the source
+  lgmutant overmax 's/call min\.3\.sysvq0asl/call max.3.sysvq0asl/g' 'the element written is within its array'
+  lgmutant staledata 's/\(asgn\S*\s*\(dot\S*\s*\(deref\S* dest\.\d+\)data\.0 0\)p\.0[^\s)]*\)//' 'fills the free memory after'
+  lgmutant rawread 's/\(dot src\.(\d+)\S* data\.0 0\)(i\.\d+\@6\)\)\)\))/(dot (deref dest.$1) data.0 0)$2/' 'reads memory before it is written'
+else
+  fail "examples/leng/copies.nim does not compile"
 fi
 
 if [ $fails -ne 0 ]; then

@@ -89,14 +89,20 @@
 ## negative.
 ##
 ## **Loops** have the form lengcgen gives `while`,
-## `ite C (loop (BODY (continue C)))`. A body may compute locals and fill one
-## array, `D[i] = V` with `i` counting up by one, into the free memory after
-## its elements; it calls nothing and does not leave. The invariant is chosen
-## (see `loop`) and then checked like any other obligation, on entry and at
-## `continue` after a run of the body from an arbitrary state that satisfies
-## it: a wrong choice can only make proofs fail. Memory the body does not fill
+## `ite C (loop (BODY (continue C)))`. A body may compute locals (calls
+## included) and write one array, `D[i] = V` with `i` counting up by one:
+## into the free memory after its elements (it fills), or into its elements
+## (it overwrites); it does not leave. The invariant is chosen (see `loop`)
+## and then checked like any other obligation, on entry and at `continue`
+## after a run of the body from an arbitrary state that satisfies it: a
+## wrong choice can only make proofs fail. Memory the body does not write
 ## must be exactly as it was. After the loop, a counter with a bound `E` is
 ## `E` (an obligation), and the state is written with `E` for it.
+##
+## **Blocks** the routine owns do not overlap, and each has an address of
+## its own, even an empty one (trusted allocator contract). A seq's length
+## may be below the count of the elements in its buffer: those beyond it
+## are free capacity again (`shrink` and `=copy` write only the length).
 ##
 ## **Arrays** held in locals (`@`'s parameter) are sequences of known length;
 ## an index out of range is an obligation.
@@ -158,8 +164,10 @@ type
     counter: SymId
     iVar, ysVar: string             ## the head's counter and elements
     conj: seq[Term]                 ## the invariant, over `iVar` and `ysVar`
-    target: bool                    ## the loop fills an array at `d`
-    d, i0, r0: Term
+    target: bool                    ## the loop writes an array at `d`
+    update: bool                    ## ... into its `n0` elements, not after them
+    d, i0, r0, n0: Term
+    keep: seq[(SymId, Term)]        ## locals the body recomputes to their value
     frame: seq[Chunk]               ## the memory it does not touch
 
   Path = object
@@ -893,6 +901,19 @@ proc returnFrom(l: var Lg; p: var Path; res: Value; n: Cursor) =
 proc sym(l: Lg; f: Cursor): string =
   if f.kind == Symbol: l.g.p.symName(f.symId) else: ""
 
+proc addBlock(l: var Lg; p: var Path; base, size: Term) =
+  ## A live block of `size` bytes at `base`: it does not overlap the others,
+  ## and has an address of its own even when it is empty (trusted allocator
+  ## contract).
+  let s = addr l.g.s
+  var apart: seq[Term] = @[]
+  for c in p.heap:
+    if c.kind == ckAlloc:
+      apart.add s[].mkOr(s[].mkAnd(s[].mkLt(base, c.base), s[].mkLe(s[].mkAdd(base, size), c.base)),
+                         s[].mkAnd(s[].mkLt(c.base, base), s[].mkLe(s[].mkAdd(c.base, c.len), base)))
+  for t in apart: l.assume(p, t)
+  p.heap.add Chunk(kind: ckAlloc, base: base, len: size)
+
 proc newBlock(l: var Lg; p: var Path; size: Term): Term =
   ## The success case of the allocator: a new block of at least `size` bytes.
   let s = addr l.g.s
@@ -902,7 +923,7 @@ proc newBlock(l: var Lg; p: var Path; size: Term): Term =
   l.assume(p, s[].mkLe(size, c))
   l.assume(p, s[].mkLe(s[].mkInt(0), c))
   l.assume(p, s[].mkLe(c, s[].mkInt(MaxBlock)))
-  p.heap.add Chunk(kind: ckAlloc, base: result, len: c)
+  l.addBlock(p, result, c)
   p.heap.add Chunk(kind: ckRaw, base: result, len: c)
 
 proc isSystem(l: Lg; f: Cursor): bool =
@@ -1123,7 +1144,9 @@ proc keepovf(l: var Lg; p: var Path; n: Cursor) =
 
 proc loopShape(l: Lg; n: Cursor; acc: var seq[SymId]; writes: var seq[Cursor]): bool =
   ## The locals a loop body assigns and its writes to memory; false when it
-  ## does more than that: calls or leaves.
+  ## does more than that or leaves. A call may only give a local its value:
+  ## the run of the body checks what it does, and `continue` that it leaves
+  ## all memory but the array alone.
   result = true
   case tag(n)
   of "stmts", "scope":
@@ -1133,13 +1156,10 @@ proc loopShape(l: Lg; n: Cursor; acc: var seq[SymId]; writes: var seq[Cursor]): 
     if not l.loopShape(kid(n, 1), acc, writes): return false
     if not kid(n, 2).isDot and not l.loopShape(kid(n, 2), acc, writes): return false
   of "asgn":
-    if kid(n, 1).isTag("call"): return false
     if kid(n, 0).kind == Symbol: acc.add kid(n, 0).symId
-    elif l.inMemory(Path(), kid(n, 0)): writes.add n
+    elif l.inMemory(Path(), kid(n, 0)) and not kid(n, 1).isTag("call"): writes.add n
     else: return false
-  of "var":
-    if kids(n).len > 3 and kid(n, 3).isTag("call"): return false
-  of "continue", "lab", "discard": discard
+  of "var", "continue", "lab", "discard": discard
   else: result = false
 
 proc mentions(n: Cursor; xs: seq[SymId]): bool =
@@ -1187,10 +1207,31 @@ proc steps(l: Lg; n: Cursor; x: SymId; dir: var int) =
       elif dir != d: dir = 0
   else: discard
 
+proc stable(n: Cursor; x: SymId; acc: seq[SymId]): bool =
+  ## Is every value the loop body `n` gives `x` computed from what it does
+  ## not assign?
+  result = true
+  case tag(n)
+  of "stmts", "scope", "ite":
+    for k in kids(n):
+      if k.kind == TagLit and not stable(k, x, acc): return false
+  of "asgn":
+    if kid(n, 0).kind == Symbol and kid(n, 0).symId == x: result = not mentions(kid(n, 1), acc)
+  else: discard
+
+proc sameElems(s: var Store; ys, xs, lo, hi: Term): Term =
+  ## `forall j: lo <= j < hi -> ys[j] = xs[j]`
+  let j = s.mkBound("j.0", SInt)
+  result = s.mkQuant(TForall, @[("j.0", SInt)], @[@[s.mkApp("sat", @[ys, j], SInt)]], s.mkImplies(
+    s.mkAnd(s.mkLe(lo, j), s.mkLt(j, hi)),
+    s.mkEq(s.mkApp("sat", @[ys, j], SInt), s.mkApp("sat", @[xs, j], SInt))))
+
 proc sameChunk(a, b: Chunk): bool =
   a.kind == b.kind and a.base == b.base and a.size == b.size and a.val == b.val and a.len == b.len
 
-proc loop(l: var Lg; p: var Path; c: Cursor; body: Cursor; n: Cursor) =
+type LoopMode = enum lmAny, lmFill, lmUpdate
+
+proc loop(l: var Lg; p: var Path; c: Cursor; body: Cursor; n: Cursor; mode = lmAny) =
   ## `ite C (loop (BODY (continue C)))` on the path where `C` held. The body
   ## computes locals and fills at most one array, `D[i] = V` with `i` counting
   ## up by one, into the raw memory after `D`'s initialized elements. The
@@ -1199,10 +1240,16 @@ proc loop(l: var Lg; p: var Path; c: Cursor; body: Cursor; n: Cursor) =
   ## satisfies it. A wrong choice can only make proofs fail.
   ##
   ## - the locals the body assigns are arbitrary; a counter keeps its
-  ##   direction;
-  ## - the array is `arr(d, 8, i, ys)` then `raw(d + 8i, r0 - 8(i - i0))`;
-  ##   `slen(ys) = i`, its first `i0` elements are those on entry, and
-  ##   element `j` from `i0` on is `V` with `i` replaced by `j` (when `V` is
+  ##   direction; a local `C` reads that the body only recomputes from what
+  ##   it does not assign keeps its value;
+  ## - when `i0` is where `D`'s elements stop (when that is not the same term,
+  ##   the path forks on it), the loop fills: the array is
+  ##   `arr(d, 8, i, ys)` then `raw(d + 8i, r0 - 8(i - i0))`, `slen(ys) = i`;
+  ## - otherwise it overwrites: the array is `arr(d, 8, n0, ys)`, `n0` the
+  ##   elements on entry, `slen(ys) = n0`, and those from `i` on are the
+  ##   elements on entry;
+  ## - either way, `ys`'s first `i0` elements are those on entry, and element
+  ##   `j` from `i0` up to `i` is `V` with `i` replaced by `j` (when `V` is
   ##   computed from what the loop does not change);
   ## - `i <= E` when `C` is `i < E`;
   ## - all other memory is unchanged.
@@ -1212,7 +1259,18 @@ proc loop(l: var Lg; p: var Path; c: Cursor; body: Cursor; n: Cursor) =
   if not l.loopShape(body, acc, writes):
     l.stop(p, "a loop body only computes locals and fills an array", n)
     return
-  var inv = LoopInv(active: true, d: NoTerm, i0: NoTerm, r0: NoTerm)
+  var inv = LoopInv(active: true, d: NoTerm, i0: NoTerm, r0: NoTerm, n0: NoTerm)
+  # the locals that change: all the body assigns but those `C` reads that
+  # it recomputes to their value
+  var free: seq[SymId] = @[]
+  for x in acc:
+    if c.isTag("lt") and x in p.defined and mentions(kid(c, 1), @[x]) and stable(body, x, acc):
+      var dup = false
+      for (y, _) in inv.keep:
+        if y == x: dup = true
+      if not dup: inv.keep.add (x, l.local(p, x, c).t)
+    else:
+      free.add x
   var V = default(Cursor)
   var elems0 = NoTerm
   var pre: seq[int] = @[]
@@ -1220,8 +1278,8 @@ proc loop(l: var Lg; p: var Path; c: Cursor; body: Cursor; n: Cursor) =
   if writes.len > 0:
     let lhs = kid(writes[0], 0)
     if writes.len > 1 or not lhs.isTag("pat") or kid(lhs, 1).kind != Symbol or
-        kid(lhs, 1).symId notin acc or not countsByOne(body, kid(lhs, 1).symId) or
-        mentions(kid(lhs, 0), acc) or
+        kid(lhs, 1).symId notin free or not countsByOne(body, kid(lhs, 1).symId) or
+        mentions(kid(lhs, 0), free) or
         l.layout(kid(l.typeOf(p, kid(lhs, 0)), 0)).size != 8:
       l.stop(p, "a loop writes memory only as `a[i] = v`, `i` counting up by one", n)
       return
@@ -1237,12 +1295,26 @@ proc loop(l: var Lg; p: var Path; c: Cursor; body: Cursor; n: Cursor) =
     pre = l.chain(p, inv.d, elems0, count, stop)
     for i, ch in p.heap:
       if ch.kind == ckRaw and ch.base == stop: ri = i
-    if ri < 0:
+    let at = s[].mkEq(count, inv.i0)
+    if mode == lmAny and count != inv.i0 and pre.len > 0 and ri >= 0:
+      var q = p
+      l.assume(q, at)
+      l.loop(q, c, body, n, lmFill)
+      l.run(q)
+      l.assume(p, s[].mkNot(at))
+      l.loop(p, c, body, n, lmUpdate)
+      return
+    if mode == lmUpdate or (count != inv.i0 and pre.len > 0 and ri < 0):
+      inv.update = true
+      inv.n0 = count
+      ri = -1
+    elif ri < 0:
       l.stop(p, "a loop fills the free memory after an array's elements", n)
       return
-    l.vc(p, s[].mkEq(count, inv.i0), "loop", "the loop starts after the array's elements", n)
-    inv.r0 = p.heap[ri].len
-  elif c.isTag("lt") and kid(c, 0).kind == Symbol and kid(c, 0).symId in acc and
+    else:
+      if mode == lmAny: l.vc(p, at, "loop", "the loop starts after the array's elements", n)
+      inv.r0 = p.heap[ri].len
+  elif c.isTag("lt") and kid(c, 0).kind == Symbol and kid(c, 0).symId in free and
       countsByOne(body, kid(c, 0).symId):
     inv.hasCounter = true
     inv.counter = kid(c, 0).symId
@@ -1250,12 +1322,12 @@ proc loop(l: var Lg; p: var Path; c: Cursor; body: Cursor; n: Cursor) =
     if p.done: return
   var bound = NoTerm
   if inv.hasCounter and c.isTag("lt") and kid(c, 0).kind == Symbol and
-      kid(c, 0).symId == inv.counter and not mentions(kid(c, 1), acc):
+      kid(c, 0).symId == inv.counter and not mentions(kid(c, 1), free):
     bound = l.ev(p, kid(c, 1))
   # the head: arbitrary values for what the body assigns
   let entry = p
   var havoc = initTable[SymId, Term]()
-  for x in acc:
+  for x in free:
     if x in p.defined and not havoc.hasKey(x):
       let lt = l.layout(p.types.getOrDefault(x))
       let old = p.env.getOrDefault(x).t
@@ -1281,22 +1353,25 @@ proc loop(l: var Lg; p: var Path; c: Cursor; body: Cursor; n: Cursor) =
     inv.ysVar = s[][ys].name
     subEntry[inv.ysVar] = elems0
     let eight = s[].mkInt(8)
-    let rawLen = s[].mkSub(inv.r0, s[].mkMul(eight, s[].mkSub(i, inv.i0)))
-    inv.conj.add s[].mkEq(s[].mkApp("slen", @[ys], SInt), i)
-    inv.conj.add s[].mkLe(s[].mkInt(0), rawLen)
     let j = s[].mkBound("j.0", SInt)
     let trig = @[@[s[].mkApp("sat", @[ys, j], SInt)]]
     if not (s[].op(inv.i0) == TInt and s[][inv.i0].val == 0):
-      inv.conj.add s[].mkQuant(TForall, @[("j.0", SInt)], trig, s[].mkImplies(
-        s[].mkAnd(s[].mkLe(s[].mkInt(0), j), s[].mkLt(j, inv.i0)),
-        s[].mkEq(s[].mkApp("sat", @[ys, j], SInt), s[].mkApp("sat", @[elems0, j], SInt))))
+      inv.conj.add sameElems(s[], ys, elems0, s[].mkInt(0), inv.i0)
     var rest: seq[Chunk] = @[]
     for k, ch in p.heap:
       if k != ri and k notin pre: rest.add ch
     inv.frame = rest
     p.heap = rest
-    p.heap.add Chunk(kind: ckArr, base: inv.d, size: 8, val: ys, len: i)
-    p.heap.add Chunk(kind: ckRaw, base: s[].mkAdd(inv.d, s[].mkMul(eight, i)), len: rawLen)
+    if inv.update:
+      inv.conj.add s[].mkEq(s[].mkApp("slen", @[ys], SInt), inv.n0)
+      inv.conj.add sameElems(s[], ys, elems0, i, inv.n0)
+      p.heap.add Chunk(kind: ckArr, base: inv.d, size: 8, val: ys, len: inv.n0)
+    else:
+      let rawLen = s[].mkSub(inv.r0, s[].mkMul(eight, s[].mkSub(i, inv.i0)))
+      inv.conj.add s[].mkEq(s[].mkApp("slen", @[ys], SInt), i)
+      inv.conj.add s[].mkLe(s[].mkInt(0), rawLen)
+      p.heap.add Chunk(kind: ckArr, base: inv.d, size: 8, val: ys, len: i)
+      p.heap.add Chunk(kind: ckRaw, base: s[].mkAdd(inv.d, s[].mkMul(eight, i)), len: rawLen)
     # the value written, from one run of `V` at the head; only kept when it
     # is computed from what the loop does not change
     let nv = l.g.vcs.len
@@ -1359,6 +1434,9 @@ proc closeLoop(l: var Lg; p: var Path; n: Cursor) =
   let inv = p.inv
   var sub = initTable[string, Term]()
   if inv.iVar.len > 0: sub[inv.iVar] = l.local(p, inv.counter, n).t
+  for (x, v) in inv.keep:
+    l.vc(p, s[].mkEq(l.local(p, x, n).t, v), "loop",
+         "the loop recomputes `" & l.g.p.baseName(x) & "` to its value", n)
   var rest = p.heap
   if inv.target:
     let i = sub.getOrDefault(inv.iVar)
@@ -1367,14 +1445,17 @@ proc closeLoop(l: var Lg; p: var Path; n: Cursor) =
     var stop = NoTerm
     let pre = l.chain(p, inv.d, elems, count, stop)
     var ri = -1
-    for k, ch in p.heap:
-      if ch.kind == ckRaw and ch.base == stop: ri = k
-    if ri < 0:
-      l.stop(p, "a loop keeps the free memory after the array it fills", n)
-      return
-    l.vc(p, s[].mkAnd(s[].mkEq(count, i),
-           s[].mkEq(p.heap[ri].len, s[].mkSub(inv.r0, s[].mkMul(s[].mkInt(8), s[].mkSub(i, inv.i0))))),
-         "loop", "the loop fills its array element by element", n)
+    if inv.update:
+      l.vc(p, s[].mkEq(count, inv.n0), "loop", "the loop overwrites its array in place", n)
+    else:
+      for k, ch in p.heap:
+        if ch.kind == ckRaw and ch.base == stop: ri = k
+      if ri < 0:
+        l.stop(p, "a loop keeps the free memory after the array it fills", n)
+        return
+      l.vc(p, s[].mkAnd(s[].mkEq(count, i),
+             s[].mkEq(p.heap[ri].len, s[].mkSub(inv.r0, s[].mkMul(s[].mkInt(8), s[].mkSub(i, inv.i0))))),
+           "loop", "the loop fills its array element by element", n)
     sub[inv.ysVar] = elems
     rest = @[]
     for k, ch in p.heap:
@@ -1517,7 +1598,7 @@ proc unfold(l: var Lg; p: Path; v: Value; xs, cap: Term): seq[Path] =
   l.assume(b, s[].mkLe(s[].mkInt(0), ln))
   l.assume(b, s[].mkLe(used, bytes))
   l.assume(b, s[].mkLe(bytes, s[].mkInt(MaxBlock)))
-  b.heap.add Chunk(kind: ckAlloc, base: d, len: bytes)
+  l.addBlock(b, d, bytes)
   b.heap.add Chunk(kind: ckArr, base: d, size: 8, val: xs, len: ln)
   b.heap.add Chunk(kind: ckRaw, base: s[].mkAdd(d, used), len: s[].mkSub(bytes, used))
   result = @[a, b]
@@ -1552,10 +1633,22 @@ proc fold(l: var Lg; p: var Path; v: Value; n: Cursor; cap: var Term): Term =
     l.vc(p, s[].mkAnd(s[].mkEq(s[].mkAdd(tail.base, tail.len), s[].mkAdd(d, bytes)),
                       s[].mkLe(s[].mkInt(0), tail.len)),
          "fold", "the buffer holds the seq's elements and its free capacity", n)
-  l.vc(p, s[].mkAnd(@[s[].mkEq(count, ln), s[].mkEq(s[].mkApp("slen", @[elems], SInt), ln),
-                      s[].mkLt(s[].mkInt(0), d)]),
-       "fold", "the seq's length is the number of its elements", n)
-  result = elems
+  if count == ln:
+    l.vc(p, s[].mkAnd(s[].mkEq(s[].mkApp("slen", @[elems], SInt), ln), s[].mkLt(s[].mkInt(0), d)),
+         "fold", "the seq's length is the number of its elements", n)
+    result = elems
+  else:
+    # a length below the elements' count: those beyond it are free capacity
+    # now (`shrink` and `=copy` of trivial elements write only the length).
+    # The seq is the prefix, a fresh variable defined by its length and
+    # elements.
+    l.vc(p, s[].mkAnd(@[s[].mkLe(s[].mkInt(0), ln), s[].mkLe(ln, count),
+                        s[].mkEq(s[].mkApp("slen", @[elems], SInt), count),
+                        s[].mkLt(s[].mkInt(0), d)]),
+         "fold", "the seq's length is at most the number of its elements", n)
+    result = l.fresh("zs", SSeq)
+    l.assume(p, s[].mkEq(s[].mkApp("slen", @[result], SInt), ln))
+    l.assume(p, sameElems(s[], result, elems, s[].mkInt(0), ln))
   var rest: seq[Chunk] = @[]
   for i, c in p.heap:
     if i != ia and i != it and i notin pre: rest.add c
