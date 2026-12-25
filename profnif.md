@@ -621,8 +621,11 @@ Slice 3 has started: loops that fill memory, with `@` as the first instance.
 - **Most hooks have no instance of their own.** nimony inlines `=dup`,
   `=copy`, `setLen`, `shrink`, `newSeq` and `newSeqOf` into their callers,
   so these can only be checked inside the routines that use them.
-- **Whole routines.** The module's own routines that take only `int`s are
-  checked under no contract: memory safety and no leaks. Two things make
+- **Whole routines.** The module's own routines whose parameters are
+  `int`s and `seq[int]`s are checked under no contract: memory safety and
+  no leaks. A borrowed `seq` goes back unchanged, a `sink` one is owned, a
+  `var seq` is the caller's object, a `seq` result goes to the caller. Leng
+  erases `sink`, so ownership comes from the `.s.nif`. Two things make
   that possible. A call into another module (not `std/system`) that is
   given only scalars, constants and globals is opaque, by a frame rule. A
   local whose address is taken lives in a stack slot.

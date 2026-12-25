@@ -254,17 +254,19 @@ else
   fail "examples/tv/passive.nim does not compile"
 fi
 
-# lgmutant NAME PERL-SUBSTITUTION EXPECTED-MESSAGE: a mutated Leng module,
-# next to the Leng of the modules it calls and below its `.s.nif`; the module
+# lgmutant NAME PERL-SUBSTITUTION EXPECTED-MESSAGE [S-SUBSTITUTION]: a mutated
+# Leng module, next to the Leng of the modules it calls and below its
+# `.s.nif`, which the optional fourth argument mutates instead; the module
 # is `$lgfile`, compiled into `$lgnc`
 lgmutant() {
   d="$WORK/lg-$1"
   rm -rf "$d"
   mkdir -p "$d/c"
   cp -R "$lgnc/c/$lgsuffix" "$d/c/"
-  cp "$lgnc/$lgsuffix.s.nif" "$d/"
   perl -0pe "$2" "$lgfile" > "$d/c/$lgsuffix/$lgsuffix.c.nif"
-  if cmp -s "$lgfile" "$d/c/$lgsuffix/$lgsuffix.c.nif"; then
+  perl -0pe "${4:-}" "$lgnc/$lgsuffix.s.nif" > "$d/$lgsuffix.s.nif"
+  if cmp -s "$lgfile" "$d/c/$lgsuffix/$lgsuffix.c.nif" &&
+      cmp -s "$lgnc/$lgsuffix.s.nif" "$d/$lgsuffix.s.nif"; then
     fail "leng mutant $1 did not change the module"
   elif bin/profnif "$d/c/$lgsuffix/$lgsuffix.c.nif" --out:"$d/out" > "$d/log" 2>&1; then
     fail "leng mutant $1 was proven"
@@ -336,6 +338,29 @@ if "$NIMONY" c --nimcache:"$WORK/nc-hooks" examples/leng/hooks.nim > "$WORK/hook
   lgmutant resizelie 's/(:resize\..*?oomHandler.*?\(asgn\S* result\.\d+\s*\()false/${1}true/s' 'the contract of `resize` holds'
 else
   fail "examples/leng/hooks.nim does not compile"
+fi
+
+# M4: user routines that take or return seqs, borrowed, `var`, `sink`
+if "$NIMONY" c --nimcache:"$WORK/nc-params" examples/leng/params.nim > "$WORK/params.log" 2>&1; then
+  lgnc="$WORK/nc-params"
+  b=$(ls "$lgnc"/*.build.nif | head -1)
+  lgsuffix=$(basename "${b%.build.nif}")
+  lgfile="$lgnc/c/$lgsuffix/$lgsuffix.c.nif"
+  if bin/profnif "$lgfile" --out:"$WORK/pm" > "$WORK/pm.log" 2>&1 &&
+      grep -q "^profnif: leng: 10 routines" "$WORK/pm.log" &&
+      bin/profcheck "$lgfile" "$WORK/pm.cert.nif" > "$WORK/pmc.log" 2>&1; then
+    echo "ok   leng params: $(grep "obligations proved" "$WORK/pm.log" | sed "s/^profnif: //"), checked"
+  else
+    fail "leng proofs of examples/leng/params.nim:"
+    cat "$WORK/pm.log" "$WORK/pmc.log"
+  fi
+  # a `sink` seq that is not freed; a read past the borrowed one; a borrowed
+  # seq freed, because the declaration says it is not `sink`
+  lgmutant sinkleak 's/(:consume\..*?)dealloc\.1\.sysvq0asl/${1}allocatedSize.0.sysvq0asl/s' 'frees all the memory it owns'
+  lgmutant borrowidx 's/(:first\..*?\(haddr a\.\d+\))0/${1}1/s' 'the element read is within its array'
+  lgmutant notsink '' 'a seq without a buffer is empty' 's/(:consume\..*?)\(sink (seq\.0\.\S+?)\)/$1$2/s'
+else
+  fail "examples/leng/params.nim does not compile"
 fi
 
 if [ $fails -ne 0 ]; then

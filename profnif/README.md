@@ -46,9 +46,13 @@ symbolic heap. On entry a `seq` is unfolded into its representation: no
 buffer, or an allocation holding the initialized elements followed by raw
 free capacity. On exit it is folded back by walking the buffer.
 
-- The module's own routines that take only `int`s are checked under no
-  contract: they must be memory safe and must not leak (`work`, `fill`).
-  That covers the hooks nimony inlines into them.
+- The module's own routines whose parameters are `int`s and `seq[int]`s
+  are checked under no contract: they must be memory safe and must not leak
+  (`work`, `fill`, and `examples/leng/params.nim`). That covers the hooks
+  nimony inlines into them. A borrowed `seq` goes back to the caller as it
+  was, a `var seq` is the caller's object, a `sink seq` must be freed or
+  passed on, and a `seq` result goes to the caller. Leng passes `sink` and
+  borrowed seqs alike: the `.s.nif` says which is which.
 - Calls are inlined from the Leng of the module that defines them, which
   lengcgen writes next to the main one (`recalcCap`, `seqFenceExit`). A
   call into a module other than `std/system` that is given only scalars,

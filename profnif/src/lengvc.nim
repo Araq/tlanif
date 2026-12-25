@@ -70,8 +70,13 @@
 ## the length's term, with the obligation that the contract implies it.
 ##
 ## **Routines.** Those with a contract in the spec, and the module's own
-## routines that take only `int`s, under no contract: memory safety and no
-## leaks.
+## routines whose parameters are `int`s and `seq[int]`s, under no contract:
+## memory safety and no leaks. A `seq` result goes to the caller. A `var seq`
+## is the caller's object. A `sink seq` is owned: the routine frees it or
+## passes it on. A plain `seq` is borrowed, and goes back to the caller as
+## the value it passed. Leng passes `sink` and borrowed seqs alike, so which
+## is which comes from the main module's `.s.nif`. A parameter whose address
+## the routine takes lives in a stack slot, like a local's.
 ##
 ## **Integers** are mathematical. Arithmetic wraps around: a result is
 ## `wrapN(exact)`, which the prelude says is `exact` when that fits the type
@@ -214,6 +219,7 @@ type
     opaque*: int                   ## calls into other modules taken as opaque
     pending: seq[(Cursor, Contract)] ## `std/system` routines used by contract, to prove
     scheduled: HashSet[string]
+    sinks: Table[string, seq[bool]] ## the main module's routines: which params are `sink`
 
 proc failL(msg: string; n: Cursor) {.noreturn.} =
   fatal "leng: " & msg & ": " & (let i = infoStr(n); if i.len > 0: i else: show(n))
@@ -1447,7 +1453,7 @@ proc exec(l: var Lg; p: var Path; n: Cursor) =
     let v = kid(n, 0)
     var r = Value(t: NoTerm)
     if not v.isDot:
-      r = if v.kind == Symbol and l.isObjType(p.types.getOrDefault(v.symId)): l.local(p, v.symId, v)
+      r = if v.kind == Symbol and l.isObjType(p.types.getOrDefault(v.symId)): l.evObj(p, v)
           else: Value(t: l.ev(p, v))
     if not p.done: l.returnFrom(p, r, n)
   else:
@@ -1569,7 +1575,9 @@ proc exitPath(l: var Lg; p: var Path; res: Value; n: Cursor) =
       v.fields["len.0"] = l.load(p, sp.p, LType(size: 8, bits: 64), n)
       v.fields["data.0"] = l.load(p, s[].mkAdd(sp.p, s[].mkInt(8)), LType(size: 8), n)
     of pkSeqVal:
-      v = p.env.getOrDefault(sp.sym)
+      # borrowed: the caller still has the value it passed
+      v.fields["len.0"] = l.binding.getOrDefault("len" & $sp.idx & ".0")
+      v.fields["data.0"] = l.binding.getOrDefault("data" & $sp.idx & ".0")
     else: continue
     if p.done: return
     var cap = NoTerm
@@ -1704,6 +1712,13 @@ proc verify(l: var Lg; decl: Cursor; c: Contract) =
     for q in paths.mitems: l.assume(q, pre)
   for q in paths.mitems:
     collectTaken(k[4], q.taken)
+    for prm in kids(k[1]):
+      # a parameter whose address the routine takes lives in a stack slot
+      let ps = kids(prm)[0].symId
+      if ps in q.taken:
+        let v = q.env.getOrDefault(ps)
+        l.box(q, ps)
+        l.storeValue(q, q.boxes.getOrDefault(ps), q.types.getOrDefault(ps), v, prm)
     q.frames.add Frame(list: k[4], idx: 0)
     l.run(q)
   l.checked.add l.routine
@@ -1828,8 +1843,9 @@ proc byContract(l: var Lg; p: var Path; n, dest, decl: Cursor): bool =
 
 proc generateLeng*(file: string; checked: var seq[string]): Gen =
   ## The obligations of every routine of Leng module `file` that has a
-  ## contract in the spec, and of the module's own routines that take only
-  ## `int`s: they must be memory safe and must not leak, under no contract.
+  ## contract in the spec, and of the module's own routines whose parameters
+  ## are `int`s and `seq[int]`s: they must be memory safe and must not leak,
+  ## under no contract.
   var l = Lg(g: Gen(p: Program(pool: newPool(), tags: newTagPool())))
   l.g.s.loadPrelude(l.g.th, PreludeText)
   l.dir = parentDir(file)
@@ -1844,7 +1860,16 @@ proc generateLeng*(file: string; checked: var seq[string]): Gen =
   # `.s.nif`, two levels up, says which module that is
   let sfile = parentDir(parentDir(l.dir)) / (name & ".s.nif")
   if not fileExists(sfile): fatal "leng: cannot find " & sfile & " to know `std/system`"
-  l.sysSuffix = openProgram(sfile, @[]).systemSuffix
+  let sp = openProgram(sfile, @[])
+  l.sysSuffix = sp.systemSuffix
+  for d in kids(sp.main):
+    # the Leng type of a `sink` parameter is the plain type: the declaration
+    # says who owns it
+    if isRoutineTag(tag(d)) and kids(d).len >= 9:
+      let r = asRoutine(d)
+      var flags: seq[bool] = @[]
+      for prm in kids(r.params): flags.add asLocal(prm).typ.isTag("sink")
+      l.sinks[sp.pool.symString(r.name)] = flags
   l.mainSuffix = name
   if l.sysSuffix.len == 0: fatal "leng: " & sfile & " does not import `std/system`"
   var mine: seq[Cursor] = @[]
@@ -1865,10 +1890,12 @@ proc generateLeng*(file: string; checked: var seq[string]): Gen =
           l.verify(d, c)
           found = true
     if not found and l.isUserRoutine(kid(d, 0).symId):
-      var ints = true
-      for k in kinds:
-        if k != pkInt: ints = false
-      if ints: l.verify(d, Contract(name: rname, kinds: kinds))
+      let sinks = l.sinks.getOrDefault(l.g.p.symName(kid(d, 0).symId))
+      var ok = sinks.len == kinds.len
+      for j, k in kinds.mpairs:
+        if k == pkSeqVal and ok and sinks[j]: k = pkSeqOwn
+        if k notin {pkInt, pkSeqVal, pkSeqRef, pkSeqOwn}: ok = false
+      if ok: l.verify(d, Contract(name: rname, kinds: kinds))
   while l.pending.len > 0:
     let (d, c) = l.pending.pop()
     l.verify(d, c)
