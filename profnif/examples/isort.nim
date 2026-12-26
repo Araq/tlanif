@@ -1,7 +1,7 @@
 ## Insertion sort, proven correct: the result is sorted and a permutation of
 ## the input.
 ##
-##   tests/run.sh
+##   tests/run.sh   (on the Shoggoth IR, M1, and on Leng, M4)
 
 import std/leanspec
 {.feature: "externalProofs".}
@@ -22,3 +22,8 @@ proc isort*(s: var seq[int]) {.ensures: sortedRange(s, 0, s.len) and perm(s, old
       s[j] = tmp
       dec j
     inc i
+
+# a caller, so that the Leng code keeps `isort`: `profnif` proves the
+# contract there too (tests/run.sh)
+var a = @[3, 1, 2]
+isort(a)

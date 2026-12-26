@@ -731,6 +731,118 @@ proc verifyRoutine(g: var Gen; decl: Cursor) =
   st.frames.add Frame(kind: fkSingle, n: r.body)
   g.run(st)
 
+proc contractTerms*(g: var Gen; s: var Store; decl: Cursor; pre, post: var Term): bool =
+  ## The contract of routine `decl`, for `lengvc` to prove on its Leng code,
+  ## as terms of `s` over the seq spec's variables: parameter `i` is `p<i>.0`
+  ## when it is an integer, `xs<i>.0` when it is a `seq` (on exit `ys<i>.0`
+  ## for a `var seq`), the result is `result.0`. `requires` and `assume`
+  ## make `pre`, `ensures` makes `post`. False for a routine whose parameters
+  ## the spec cannot name (a `var int`, say).
+  let r = asRoutine(decl)
+  let ps = g.paramList(decl)
+  var entry = initTable[SymId, Val]()
+  var exit = initTable[SymId, Val]()
+  swap(g.s, s)
+  result = true
+  for i in 0 ..< ps.len:
+    let t = g.tyOf(ps[i][1])
+    g.tys[ps[i][0]] = t
+    if t.sort == SSeq:
+      entry[ps[i][0]] = Val(kind: vkTerm, term: g.s.mkBound("xs" & $i & ".0", SSeq))
+      let o = if isMutType(ps[i][1]): "ys" else: "xs"
+      exit[ps[i][0]] = Val(kind: vkTerm, term: g.s.mkBound(o & $i & ".0", SSeq))
+    elif isMutType(ps[i][1]):
+      result = false
+    else:
+      let v = Val(kind: vkTerm, term: g.s.mkBound("p" & $i & ".0", t.sort))
+      entry[ps[i][0]] = v
+      exit[ps[i][0]] = v
+  pre = g.s.mkTrue()
+  post = g.s.mkTrue()
+  if result:
+    g.entry = entry
+    var st = State(env: entry)
+    var cs: seq[Term] = @[]
+    for name in ["requires", "assume"]:
+      for e in pragmaArgs(r.pragmas, name): cs.add g.tr(st, e, true)
+    pre = g.s.mkAnd(cs)
+    cs = @[]
+    if not r.retType.isDot and tag(r.retType) != "void":
+      g.curResult = g.s.mkBound("result.0", g.tyOf(r.retType).sort)
+    st.env = exit
+    for e in pragmaArgs(r.pragmas, "ensures"): cs.add g.tr(st, e, true)
+    post = g.s.mkAnd(cs)
+  swap(g.s, s)
+
+proc sortOf(g: var Gen; t: Cursor; so: var Sort): bool =
+  ## `tyOf` for a type the obligations may not support: false then.
+  result = true
+  case tag(t)
+  of "i", "u": so = SInt
+  of "bool": so = SBool
+  of "mut", "out", "sink", "lent": result = g.sortOf(kid(t, 0), so)
+  else:
+    result = false
+    if t.isSym:
+      let d = g.p.decl(t.symId)
+      if not d.cursorIsNil and d.isTag("type"):
+        let tv = kid(d, 2)
+        if tv.isTag("at"):
+          let k = kids(tv)
+          if k.len == 2 and k[0].isSym and g.p.baseName(k[0].symId) == "seq" and
+              tag(k[1]) == "i":
+            so = SSeq
+            result = true
+
+proc collectLocals(g: var Gen; n: Cursor; env: var Table[SymId, Val]) =
+  ## Every local of `n` whose type the obligations support, as the bound
+  ## variable `L:<its symbol>`.
+  if n.kind != TagLit: return
+  if tag(n) in ["var", "let", "cursor", "param"]:
+    let l = asLocal(n)
+    var so = SInt
+    if g.sortOf(l.typ, so):
+      g.tys[l.name] = Ty(sort: so, bits: 64)
+      env[l.name] = Val(kind: vkTerm, term: g.s.mkBound("L:" & g.p.symName(l.name), so))
+  for a in kids(n): g.collectLocals(a, env)
+
+proc collectLoops(n: Cursor; acc: var seq[Cursor]) =
+  if n.kind != TagLit: return
+  if n.isTag("loop"): acc.add n
+  for a in kids(n): collectLoops(a, acc)
+
+proc loopInvariants*(g: var Gen; s: var Store; decl: Cursor): seq[(string, Term)] =
+  ## The loops of routine `decl` that have invariants, by the source position
+  ## of the loop, for `lengvc` to check on its Leng code: the conjunction of
+  ## the invariants as a term of `s`. A local `x` is the bound variable
+  ## `L:<x's symbol>`; `old(p)` of parameter `i` is `xs<i>.0` (a `seq`) or
+  ## `p<i>.0`, as in `contractTerms`.
+  result = @[]
+  let r = asRoutine(decl)
+  let ps = g.paramList(decl)
+  swap(g.s, s)
+  var env = initTable[SymId, Val]()
+  g.collectLocals(r.params, env)
+  g.collectLocals(r.body, env)
+  var entry = initTable[SymId, Val]()
+  for i in 0 ..< ps.len:
+    var so = SInt
+    if g.sortOf(ps[i][1], so):
+      let nm = if so == SSeq: "xs" & $i & ".0" else: "p" & $i & ".0"
+      entry[ps[i][0]] = Val(kind: vkTerm, term: g.s.mkBound(nm, so))
+  g.entry = entry
+  var loops: seq[Cursor] = @[]
+  collectLoops(r.body, loops)
+  for lp in loops:
+    var invs: seq[Cursor] = @[]
+    collectInvariants(kid(lp, 0), invs)
+    if invs.len > 0:
+      var st = State(env: env)
+      var cs: seq[Term] = @[]
+      for e in invs: cs.add g.tr(st, e, true)
+      result.add (infoStr(lp), g.s.mkAnd(cs))
+  swap(g.s, s)
+
 proc isVerified(g: Gen; decl: Cursor): bool =
   ## Every routine of the module with a body, except generic ones (whose
   ## instances live elsewhere), instances, and spec functions.

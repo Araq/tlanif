@@ -669,6 +669,45 @@ Slice 3 has started: loops that fill memory, with `@` as the first instance.
   `noinc` mutant), as it rejects an unreported failure (`silentadd`,
   `silentat`, `silentresize`).
 
+Slice 4, the bridge, has started, at the Leng level: a user routine's
+contract is proven on its Leng code, so the value semantics of client code
+becomes a theorem about the code that runs, below every pass that is not
+validated on its own (hexer's inliner, lowering, Leng generation).
+- **Why not the value level.** Replacing M1's built-in sequence theory by
+  the proven contracts would need the instances `[]`, `[]=` and `len` to
+  exist in Leng, but hexer's inliner splices them into their callers
+  (`isort` has none of its own), and it cannot be switched off. Proving
+  the user's contract on Leng covers the inliner instead of trusting it;
+  the seq contracts remain summaries where a call stays a call.
+- **User contracts.** `vcgen` translates a routine's `requires`/`ensures`
+  from the `.s.nif` over the seq spec's variables: a seq parameter is its
+  abstract value, `xs<i>` on entry and `ys<i>` on exit. nimony splits a
+  routine with a `requires` into a checking wrapper and its body; both are
+  proven.
+- **User loop invariants** are matched to Leng's loops by source position.
+  An invariant holds where the source evaluates the guard: in Leng that is
+  before the statements at the end of the body that recompute what
+  `continue C` reads (`s.len` is hoisted), or at the `continue` of a loop
+  that leaves by jumps (`while j > 0 and s[j-1] > s[j]`). The first
+  iteration runs from the entry state to that point; one arbitrary
+  iteration runs from there with arbitrary locals and arbitrary
+  representations of the seqs the loop may change; what leaves the loop
+  goes on after it. Any such point is sound, since the invariant is checked
+  where it is assumed; this one makes the user's invariants suffice.
+  Havocking once from the entry state instead of at each path of the first
+  iteration keeps nested loops linear (the other way ran out of memory).
+- **What Leng adds.** The `old(s)` in an invariant makes Leng copy `s` at
+  run time, in every iteration, and free the copy; the copies are checked
+  like any other code. Generic instances are inlined wherever they land
+  (`len` for `seq[int]` in leanspec's module).
+- **Status.** `examples/isort.nim` is proven on Leng (24K obligations, 45 s,
+  checked in 1 s), and its mutants fail there too; so do the mutants of
+  `examples/leng/contracts.nim`. The engine (untrusted) gained a fix: a
+  `!=` split whose equal case is impossible for another reason than
+  congruence no longer gives up.
+- **Next.** Calls between user routines by their contracts (now they are
+  inlined, so recursion is out of reach), `result` in invariants, `string`.
+
 **M5: bits.** SAT + bit-blasting with DRAT certificates. `cast`, shifts,
 masks, fixed-width overflow behaviour.
 

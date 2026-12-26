@@ -89,6 +89,32 @@ else
   echo "ok   missing proof: $(grep -m1 Error "$WORK/missing.log")"
 fi
 
+# M4, the bridge: isort's contract and loop invariants proven on its Leng
+# code, from the same build; a mutant must fail there too
+# lengof NAME: the Leng module of `$WORK/nc-NAME`
+lengof() {
+  b=$(ls "$WORK/nc-$1"/*.build.nif | head -1)
+  m=$(basename "${b%.build.nif}")
+  echo "$WORK/nc-$1/c/$m/$m.c.nif"
+}
+lgfile=$(lengof isort)
+if bin/profnif "$lgfile" --out:"$WORK/isl" > "$WORK/isl.log" 2>&1 &&
+    grep -q "^profnif: leng: .*isort\.1\." "$WORK/isl.log" &&
+    bin/profcheck "$lgfile" "$WORK/isl.cert.nif" > "$WORK/islc.log" 2>&1; then
+  echo "ok   leng isort: $(grep "obligations proved" "$WORK/isl.log" | sed "s/^profnif: //"), checked"
+else
+  fail "leng proof of examples/isort.nim:"
+  cat "$WORK/isl.log" "$WORK/islc.log"
+fi
+if bin/profnif "$(lengof isort_brokenswap)" --out:"$WORK/isl-brokenswap" > "$WORK/isl-brokenswap.log" 2>&1; then
+  fail "leng mutant brokenswap of isort was proven"
+elif grep -q "the loop invariant is preserved" "$WORK/isl-brokenswap.log"; then
+  echo "ok   leng isort mutant brokenswap: $(grep -m1 "the loop invariant is preserved" "$WORK/isl-brokenswap.log" | sed 's/.*Error: //')"
+else
+  fail "leng mutant brokenswap of isort rejected for another reason:"
+  cat "$WORK/isl-brokenswap.log"
+fi
+
 # translation validation of the destroyer: a clean run, then mutated outputs
 tvdump="$WORK/tv-dump"
 mkdir -p "$tvdump"
@@ -393,6 +419,53 @@ if "$NIMONY" c --nimcache:"$WORK/nc-copies" examples/leng/copies.nim > "$WORK/co
 else
   fail "examples/leng/copies.nim does not compile"
 fi
+
+# M4, the bridge: user contracts and loop invariants proven on Leng
+if "$NIMONY" c --nimcache:"$WORK/nc-contracts" examples/leng/contracts.nim > "$WORK/contracts.log" 2>&1; then
+  lgnc="$WORK/nc-contracts"
+  lgfile=$(lengof contracts)
+  lgsuffix=$(basename "$lgfile" .c.nif)
+  if bin/profnif "$lgfile" --out:"$WORK/ct" > "$WORK/ct.log" 2>&1 &&
+      grep -q "^profnif: leng: 10 routines" "$WORK/ct.log" &&
+      bin/profcheck "$lgfile" "$WORK/ct.cert.nif" > "$WORK/ctc.log" 2>&1; then
+    echo "ok   leng contracts: $(grep "obligations proved" "$WORK/ct.log" | sed "s/^profnif: //"), checked"
+  else
+    fail "leng proofs of examples/leng/contracts.nim:"
+    cat "$WORK/ct.log" "$WORK/ctc.log"
+  fi
+  # miscompiles, as Leng mutants: nimony checks simple invariants itself, so
+  # a source with a wrong one does not compile. `zeroAll` writing past the
+  # element, `count` stepping its counter by two
+  lgmutant ctpast 's/(\\5B\\5D=\.8\.\w+`body\.0\. s\.\d+ )(i\.\d+)\S*/$1(add (i 64) $2 1)/' 'the element written is within its array'
+  lgmutant ctskip 's/(\(asgn\S* (c\.\d+)\S*\s*\(add\s*\(i\S* 64\)\2\S*) 1\)/$1 2)/' 'the loop invariant is preserved'
+else
+  fail "examples/leng/contracts.nim does not compile"
+fi
+
+# ctmutant NAME SED-SCRIPT EXPECTED-MESSAGE: a copy of
+# examples/leng/contracts.nim with one bug, rejected on Leng
+ctmutant() {
+  d="$WORK/ct-$1"
+  mkdir -p "$d"
+  sed "$2" examples/leng/contracts.nim > "$d/contracts.nim"
+  if cmp -s examples/leng/contracts.nim "$d/contracts.nim"; then
+    fail "contracts mutant $1 did not change the source"
+  elif ! "$NIMONY" c --nimcache:"$WORK/nc-ct-$1" "$d/contracts.nim" > "$d/compile.log" 2>&1; then
+    fail "contracts mutant $1 does not compile"
+  elif bin/profnif "$(lengof ct-$1)" --out:"$d/out" > "$d/log" 2>&1; then
+    fail "contracts mutant $1 was proven"
+  elif grep -q -- "$3" "$d/log"; then
+    echo "ok   contracts mutant $1: $(grep -m1 -- "$3" "$d/log" | sed 's/.*Error: //')"
+  else
+    fail "contracts mutant $1 rejected for another reason:"
+    cat "$d/log"
+  fi
+}
+ctmutant wrongfirst 's/  result = s\[0\]/  result = s[s.len - 1]/' 'the postcondition of `first'
+ctmutant wrongset 's/  s\[0\] = v/  s[0] = v + 1/' 'the postcondition of `setFirst'
+ctmutant overtwice 's/  result = x + x/  result = x + x + 1/' 'the postcondition of `twice'
+# the invariant no longer names `s`, which the loop writes
+ctmutant nolen 's/ and s.len == old(s).len.}$/.}/' 'a loop changes no memory but that of the seqs its invariant names'
 
 if [ $fails -ne 0 ]; then
   echo "$fails test(s) failed"

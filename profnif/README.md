@@ -91,6 +91,23 @@ free capacity. On exit it is folded back by walking the buffer.
 - Blocks do not overlap, and each has an address of its own. A seq's
   length may drop below the count of the elements in its buffer, as after
   `shrink` or a shorter `=copy`; the elements beyond it are free capacity.
+- **User contracts (the bridge).** A routine of the module with
+  `requires`/`ensures` has them proven on its Leng code. They are taken
+  from the routine's `.s.nif` and translated over the spec's variables
+  (`xs<i>`/`ys<i>` are a seq parameter's abstract value on entry and exit),
+  so a seq is its abstract value there. The user's loop invariants are
+  matched to Leng's loops by source position. Each invariant holds where
+  the source evaluates the guard: before the statements at the end of the
+  body that recompute what `continue C` reads (Leng hoists `s.len`), or at
+  the `continue` of a loop that leaves by jumps. The first iteration runs
+  from the entry state to that point. One arbitrary iteration runs from
+  there: the locals the body assigns are arbitrary, the seqs the invariant
+  names that the loop may change have an arbitrary representation, and
+  all other memory must come back as it was. This covers everything below
+  the `.s.nif`: hexer's inliner (`[]`, `[]=` and `len` are spliced into
+  `isort`), lowering, and the runtime copies Leng makes for `old(s)` in
+  invariants. `examples/isort.nim` takes 24K obligations, 45 s, checked in
+  1 s; `examples/leng/contracts.nim` is smaller.
 
 Arithmetic wraps around, as nimony's does: a result is `wrapN(exact)`, and
 the prelude says that this is `exact` when it fits. So only a proof that

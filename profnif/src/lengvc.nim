@@ -83,6 +83,13 @@
 ## is which comes from the main module's `.s.nif`. A parameter whose address
 ## the routine takes lives in a stack slot, like a local's.
 ##
+## **User contracts.** A routine of the module with `requires`/`ensures`
+## has them proven on its Leng code: `vcgen` translates them from the
+## routine's `.s.nif` over the spec variables, a seq parameter as its
+## abstract value. Its loop invariants are matched to Leng's loops by source
+## position; see `userLoop`. A generic instance is inlined wherever it lands
+## (`len` for `seq[int]` in leanspec's module): its code is the generic's.
+##
 ## **Integers** are mathematical. Arithmetic wraps around: a result is
 ## `wrapN(exact)`, which the prelude says is `exact` when that fits the type
 ## and a value of the type otherwise, so a proof that needs the exact value
@@ -161,6 +168,9 @@ type
     types: Table[SymId, Cursor]
     boxes: Table[SymId, Term]
     taken: HashSet[SymId]
+    userLoop: bool                  ## the body of a loop with a user invariant
+    cut: int                        ## ... the index of its cut
+    passCut: bool                   ## ... havoced at the cut: run on
 
   LoopInv = object
     ## What a loop body must re-establish at `continue`.
@@ -174,6 +184,10 @@ type
     d, i0, r0, n0: Term
     keep: seq[(SymId, Term)]        ## locals the body recomputes to their value
     frame: seq[Chunk]               ## the memory it does not touch
+    user: bool                      ## the invariant is the user's, `conjU`
+    conjU: Term                     ## over `L:<local>` and the spec variables
+    boxes: seq[Term]                ## stack slots that exist at the head
+    havoced: bool                   ## past the cut once: arbitrary iteration
 
   Path = object
     env: Table[SymId, Value]
@@ -189,6 +203,7 @@ type
     oom: Term                       ## the out-of-memory handler ran (ghost);
                                     ## NoTerm: it did not
     inv: LoopInv
+    outer: seq[(LoopInv, bool)]     ## enclosing user loops: `inv`, `loopBody`
     done: bool
 
   ParamKind = enum
@@ -200,6 +215,9 @@ type
     requires, ensures: Cursor
     summary: bool        ## call sites use the contract instead of the body
     keeps: seq[string]   ## `len<i>.0`: the seq's length is unchanged
+    user: bool           ## a user routine's contract, from its `.s.nif`:
+    pre, post: Term      ## ... over the spec variables
+    loops: seq[(string, Term)] ## its loops' invariants, by source position
 
   SeqParam = object
     idx: int
@@ -235,6 +253,8 @@ type
     pending: seq[(Cursor, Contract)] ## `std/system` routines used by contract, to prove
     scheduled: HashSet[string]
     sinks: Table[string, seq[bool]] ## the main module's routines: which params are `sink`
+    sg: Gen                        ## the main module's `.s.nif`, for user contracts
+    sdecls: Table[string, Cursor]  ## its routines, by symbol
 
 proc failL(msg: string; n: Cursor) {.noreturn.} =
   fatal "leng: " & msg & ": " & (let i = infoStr(n); if i.len > 0: i else: show(n))
@@ -880,7 +900,10 @@ proc unwindTo(p: var Path; lab: SymId): bool =
       if ks[i].isTag("lab") and kid(ks[i], 0).symId == lab:
         p.frames[^1].idx = i + 1
         return true
-    discard p.frames.pop()
+    let f = p.frames.pop()
+    if f.userLoop:
+      # a jump out of a loop with a user invariant
+      (p.inv, p.loopBody) = p.outer.pop()
 
 proc exitPath(l: var Lg; p: var Path; res: Value; n: Cursor)
 proc run(l: var Lg; p: Path)
@@ -936,12 +959,20 @@ proc newBlock(l: var Lg; p: var Path; size: Term): Term =
 proc isSystem(l: Lg; f: Cursor): bool =
   result = f.kind == Symbol and moduleOfName(l.g.p.symName(f.symId)) == l.sysSuffix
 
+proc isInstance(name: string): bool =
+  ## `len.3.I12oavy1.lea0ockra1`: an instance of a generic routine, which
+  ## lands in the module that first needs it.
+  let parts = name.split('.')
+  result = parts.len == 4 and parts[2].len > 1 and parts[2][0] == 'I'
+
 proc isForeign(l: Lg; f: Cursor): bool =
-  ## A routine of a module other than the main one and `std/system`.
+  ## A routine of a module other than the main one and `std/system`, and not
+  ## an instance (whose code is a generic's, wherever it lands).
   result = false
   if f.kind == Symbol:
-    let m = moduleOfName(l.g.p.symName(f.symId))
-    result = m.len > 0 and m != l.mainSuffix and m != l.sysSuffix
+    let name = l.g.p.symName(f.symId)
+    let m = moduleOfName(name)
+    result = m.len > 0 and m != l.mainSuffix and m != l.sysSuffix and not isInstance(name)
 
 proc isScalar(t: Cursor): bool =
   t.isTag("i") or t.isTag("u") or t.isTag("c") or t.isTag("f") or t.isTag("bool")
@@ -1480,6 +1511,283 @@ proc closeLoop(l: var Lg; p: var Path; n: Cursor) =
   for t in inv.conj:
     l.vc(p, s[].substVars(t, sub), "loop", "the loop invariant is preserved", n)
 
+# ---------------------------------------------------------------- user loops
+
+proc boundNames(s: Store; t: Term; acc: var seq[string]) =
+  ## The bound variables `L:<local>` that occur in `t`.
+  let n = s[t]
+  if n.op == TBound:
+    if n.name.startsWith("L:") and n.name notin acc: acc.add n.name
+  else:
+    for a in n.args: boundNames(s, a, acc)
+
+proc localNamed(l: Lg; p: Path; name: string): SymId =
+  result = SymId(0)
+  for k in p.env.keys:
+    if l.g.p.symName(k) == name: result = k
+
+proc seqParamOf(l: Lg; x: SymId): int =
+  ## The `var seq` parameter `x` is, or -1.
+  result = -1
+  for i, sp in l.seqParams:
+    if sp.kind == pkSeqRef and sp.sym == x: result = i
+
+proc seqValue(l: var Lg; p: var Path; x: SymId; n: Cursor): Value =
+  ## The representation of the seq local or `var seq` parameter `x`.
+  let i = l.seqParamOf(x)
+  if i >= 0:
+    let a = l.seqParams[i].p
+    result = Value(t: NoTerm)
+    result.fields["len.0"] = l.load(p, a, LType(size: 8, bits: 64), n)
+    result.fields["data.0"] = l.load(p, l.g.s.mkAdd(a, l.g.s.mkInt(8)), LType(size: 8), n)
+  else:
+    result = l.local(p, x, n)
+    if not (result.fields.hasKey("len.0") and result.fields.hasKey("data.0")):
+      failL "a loop invariant names `" & l.g.p.symName(x) & "` as a seq, which it is not", n
+
+proc collectAssigned(n: Cursor; acc: var seq[SymId]) =
+  if n.kind != TagLit: return
+  if n.isTag("asgn") and kid(n, 0).kind == Symbol and kid(n, 0).symId notin acc:
+    acc.add kid(n, 0).symId
+  for k in kids(n): collectAssigned(k, acc)
+
+proc isSeqLocal(l: var Lg; p: Path; x: SymId): bool =
+  l.isSeqType(p.types.getOrDefault(x)) or l.seqParamOf(x) >= 0
+
+proc changes(l: var Lg; p: Path; x: SymId; body: Cursor): bool =
+  ## May the loop `body` change the seq `x`? A `var seq` parameter, or a
+  ## local the body assigns.
+  var assigned: seq[SymId] = @[]
+  collectAssigned(body, assigned)
+  result = l.seqParamOf(x) >= 0 or x in assigned
+
+proc userMap(l: var Lg; p: var Path; names: seq[string]; body, n: Cursor): Table[string, Term] =
+  ## The invariant's variables at this point: the spec variables, each
+  ## local's value, each seq folded; the chunks of those the loop changes
+  ## leave the heap.
+  result = l.binding
+  for nm in names:
+    let x = l.localNamed(p, nm.substr(2))
+    if x == SymId(0):
+      failL "a loop invariant names `" & nm.substr(2) & "`, which the Leng code does not have", n
+    if p.done: return
+    if l.isSeqLocal(p, x):
+      var cap = NoTerm
+      let v = l.seqValue(p, x, n)
+      if p.done: return
+      if l.changes(p, x, body):
+        result[nm] = l.fold(p, v, n, cap)
+      else:
+        var probe = p
+        result[nm] = l.fold(probe, v, n, cap)
+        p.hyps = probe.hyps
+        if probe.done: p.done = true
+    else:
+      result[nm] = l.local(p, x, n).t
+
+proc seqCells(l: var Lg; p: Path; names: seq[string]): seq[Term] =
+  ## The addresses of the `len` and `data` of the `var seq` parameters the
+  ## invariant names: their values change, they stay.
+  result = @[]
+  for nm in names:
+    let i = l.seqParamOf(l.localNamed(p, nm.substr(2)))
+    if i >= 0:
+      let a = l.seqParams[i].p
+      result.add a
+      result.add l.g.s.mkAdd(a, l.g.s.mkInt(8))
+
+proc framed(heap: seq[Chunk]; cells, boxes: seq[Term]): seq[Chunk] =
+  result = @[]
+  for ch in heap:
+    if not (ch.kind == ckCell and ch.base in cells) and ch.base notin boxes: result.add ch
+
+proc computesGuard(n, c: Cursor): bool =
+  ## Does statement `n` only compute locals that the guard `c` reads (an
+  ## inlined `len(s)`: assignments, scopes and labels)? Any cut is sound;
+  ## this one is where the source has the invariant.
+  case tag(n)
+  of "asgn": result = kid(n, 0).kind == Symbol and mentions(c, @[kid(n, 0).symId])
+  of "scope", "stmts":
+    result = true
+    for k in kids(n):
+      if not computesGuard(k, c): result = false
+  of "lab": result = true
+  else: result = false
+
+proc userLoop(l: var Lg; p: var Path; c, body: Cursor; conj: Term; n: Cursor) =
+  ## A loop with the user's invariant `conj`, from the `.s.nif`: `ite C
+  ## (loop (BODY (continue C)))` on the path where `C` held (`c`), or
+  ## `(loop BODY)` that leaves by jumps (`c` is nil). The invariant holds
+  ## where the source evaluates the guard: before the statements at the end
+  ## of the body that compute what `C` reads (`x = len(s)`), at its
+  ## `continue` for a loop that leaves by jumps. That point is the *cut*.
+  ##
+  ## The invariant holds on entry. The first iteration runs from there to
+  ## the cut, where the invariant must hold again and all memory but that of
+  ## the seqs the invariant names must be as on entry. An arbitrary
+  ## iteration starts at the cut, from the entry state with arbitrary values
+  ## for the locals the body assigns and arbitrary representations
+  ## (unfolded) for the seqs the invariant names that the loop may change,
+  ## assuming the invariant: the rest of the body, `continue` (back to the
+  ## top of the body, or out of the loop) and the body again up to the cut
+  ## run from there, with the routine's frames around them, so that what
+  ## leaves the loop goes on after it. At the cut, the same as after the
+  ## first iteration must hold.
+  let s = addr l.g.s
+  var names: seq[string] = @[]
+  boundNames(s[], conj, names)
+  let cells = l.seqCells(p, names)
+  var boxes: seq[Term] = @[]
+  for _, a in p.boxes: boxes.add a
+  var h = p
+  let m0 = l.userMap(h, names, body, n)
+  if h.done:
+    p.done = true
+    return
+  l.vc(h, s[].subst(conj, m0), "loop", "the loop invariant holds on entry", n)
+  # the first iteration knows it too: the folds only added facts about the
+  # chunks it still has
+  p.hyps = h.hyps
+  let ks = kids(body)
+  var cut = ks.len - 1
+  if not c.cursorIsNil:
+    while cut > 0 and computesGuard(ks[cut-1], c): dec cut
+  let inv = LoopInv(active: true, user: true, conjU: conj, frame: framed(h.heap, cells, boxes),
+                    boxes: boxes, d: NoTerm, i0: NoTerm, r0: NoTerm, n0: NoTerm)
+  # an arbitrary iteration, from the cut
+  var assigned: seq[SymId] = @[]
+  collectAssigned(body, assigned)
+  for x in assigned:
+    if x in h.defined and not h.boxes.hasKey(x) and not l.isSeqLocal(h, x):
+      let t = h.types.getOrDefault(x)
+      if l.isObjType(t): failL "a loop assigns `" & l.g.p.symName(x) & "`, an object", n
+      h.setLocal(x, Value(t: l.fresh(l.g.p.baseName(x), if t.isTag("bool"): SBool else: SInt)))
+  var paths = @[h]
+  for nm in names:
+    let x = l.localNamed(h, nm.substr(2))
+    if l.isSeqLocal(h, x) and l.changes(h, x, body):
+      let ln = l.fresh("len", SInt)
+      let d = l.fresh("data", SInt)
+      let cap = l.fresh("cap", SInt)
+      let xs = l.fresh("xs", SSeq)
+      var v = Value(t: NoTerm)
+      v.fields["len.0"] = ln
+      v.fields["data.0"] = d
+      let i = l.seqParamOf(x)
+      var next: seq[Path] = @[]
+      for q0 in paths:
+        var q = q0
+        if i >= 0:
+          let a = l.seqParams[i].p
+          for ch in q.heap.mitems:
+            if ch.kind == ckCell and ch.base == a: ch.val = ln
+            elif ch.kind == ckCell and ch.base == s[].mkAdd(a, s[].mkInt(8)): ch.val = d
+        else:
+          q.setLocal(x, v)
+        var rs = l.unfold(q, v, xs, cap)
+        let zero = s[].mkInt(0)
+        if i >= 0:
+          let a = l.seqParams[i].p
+          for ch in rs[0].heap.mitems:
+            if ch.kind == ckCell and (ch.base == a or ch.base == s[].mkAdd(a, s[].mkInt(8))):
+              ch.val = zero
+        else:
+          var z = Value(t: NoTerm)
+          z.fields["len.0"] = zero
+          z.fields["data.0"] = zero
+          rs[0].env[x] = z
+        for r in rs: next.add r
+      paths = next
+  for q in paths.mitems:
+    var probe = q
+    let m = l.userMap(probe, names, body, n)
+    if probe.done: continue
+    l.assume(q, s[].subst(conj, m))
+    # an earlier iteration may have reported a failure
+    let oom = l.fresh("oom", SBool)
+    q.oom = if q.oom == NoTerm: oom else: s[].mkOr(q.oom, oom)
+    q.outer.add (q.inv, q.loopBody)
+    q.inv = inv
+    q.inv.havoced = true
+    q.loopBody = true
+    q.frames.add Frame(list: body, idx: cut, userLoop: true, cut: cut, passCut: true)
+    l.run(q)
+  # the first iteration, on this path
+  p.outer.add (p.inv, p.loopBody)
+  p.inv = inv
+  p.loopBody = true
+  p.frames.add Frame(list: body, idx: 0, userLoop: true, cut: cut)
+
+proc closeUser(l: var Lg; p: var Path; n: Cursor) =
+  ## The cut of a loop with a user invariant, after the first or an
+  ## arbitrary iteration: see `userLoop`.
+  let s = addr l.g.s
+  let inv = p.inv
+  var names: seq[string] = @[]
+  boundNames(s[], inv.conjU, names)
+  let cells = l.seqCells(p, names)
+  let body = p.frames[^1].list
+  let m = l.userMap(p, names, body, n)
+  if p.done: return
+  let rest = framed(p.heap, cells, inv.boxes)
+  var same = true
+  for ch in rest:
+    var found = false
+    for f in inv.frame:
+      if sameChunk(ch, f): found = true
+    if not found:
+      # a stack slot of a local the body declared is not part of the frame
+      var mine = false
+      for x, a in p.boxes:
+        if a notin inv.boxes and (ch.base == a or l.inBlock(ch, a)): mine = true
+      if not mine: same = false
+  for f in inv.frame:
+    var found = false
+    for ch in rest:
+      if sameChunk(ch, f): found = true
+    if not found: same = false
+  if not same:
+    l.stop(p, "a loop changes no memory but that of the seqs its invariant names", n)
+    return
+  l.vc(p, s[].subst(inv.conjU, m), "loop",
+       if inv.havoced: "the loop invariant is preserved" else: "the first iteration establishes the loop invariant", n)
+  p.done = true
+
+proc leaveUser(p: var Path) =
+  ## Out of the innermost loop with a user invariant: what follows it runs.
+  var f = p.frames.pop()
+  while not f.userLoop: f = p.frames.pop()
+  (p.inv, p.loopBody) = p.outer.pop()
+
+proc continueUser(l: var Lg; p: var Path; n: Cursor) =
+  ## `continue C` of a loop with a user invariant, past its cut: out of the
+  ## loop when `C` fails, else back to the top of the body.
+  let c = kid(n, 0)
+  if not c.isDot:
+    let cv = l.ev(p, c)
+    if p.done: return
+    var q = p
+    l.assume(q, l.g.s.mkNot(cv))
+    q.leaveUser()
+    l.run(q)
+    l.assume(p, cv)
+  p.frames[^1].idx = 0
+
+proc userInvariant(l: Lg; p: Path; lp, outer: Cursor; conj: var Term): bool =
+  ## Does the loop `lp` (in `outer`, the `ite` of a `while`) have an
+  ## invariant in the `.s.nif`? Only the routine's own loops do, not those
+  ## of inlined calls.
+  result = false
+  if not l.cur.user: return
+  for f in p.frames:
+    if f.call: return
+  var pos = infoStr(lp)
+  if pos.len == 0 and not outer.cursorIsNil: pos = infoStr(outer)
+  for (w, t) in l.cur.loops:
+    if w == pos:
+      conj = t
+      result = true
+
 proc exec(l: var Lg; p: var Path; n: Cursor) =
   ## One statement; forks run through `run`.
   case tag(n)
@@ -1512,8 +1820,11 @@ proc exec(l: var Lg; p: var Path; n: Cursor) =
     if not p.unwindTo(kid(n, 0).symId): failL "jump to a label not in scope", n
   of "continue":
     if not p.loopBody: failL "`continue` outside of a loop", n
-    l.closeLoop(p, n)
-    p.done = true
+    if p.inv.user:
+      l.continueUser(p, n)
+    else:
+      l.closeLoop(p, n)
+      p.done = true
   of "ite":
     let c = l.ev(p, kid(n, 0))
     if p.done: return
@@ -1531,12 +1842,20 @@ proc exec(l: var Lg; p: var Path; n: Cursor) =
       let bk = kids(body)
       if not (bk.len > 0 and bk[^1].isTag("continue") and eqTree(kid(bk[^1], 0), kid(n, 0))):
         failL "unsupported loop", th[0]
-      l.loop(p, kid(n, 0), body, th[0])
+      var conj = NoTerm
+      if l.userInvariant(p, th[0], n, conj):
+        l.userLoop(p, kid(n, 0), body, conj, th[0])
+      else:
+        l.loop(p, kid(n, 0), body, th[0])
     else:
       p.frames.add Frame(list: kid(n, 1), idx: 0)
     if l.g.s.op(c) != TTrue: l.run(q)
   of "loop":
-    failL "unsupported loop", n
+    var conj = NoTerm
+    if l.userInvariant(p, n, default(Cursor), conj):
+      l.userLoop(p, default(Cursor), kid(n, 0), conj, n)
+    else:
+      failL "unsupported loop", n
   of "ret":
     let v = kid(n, 0)
     var r = Value(t: NoTerm)
@@ -1561,8 +1880,15 @@ proc run(l: var Lg; p: Path) =
       continue
     let ks = kids(f.list)
     if f.idx >= ks.len:
+      if f.userLoop: failL "a loop body without `continue`", f.list
       discard p.frames.pop()
       continue
+    if f.userLoop and f.idx == f.cut:
+      if f.passCut:
+        p.frames[^1].passCut = false
+      else:
+        l.closeUser(p, ks[f.idx])
+        continue
     inc p.frames[^1].idx
     l.exec(p, ks[f.idx])
 
@@ -1702,7 +2028,9 @@ proc exitPath(l: var Lg; p: var Path; res: Value; n: Cursor) =
   if l.seqResult: discard
   elif res.t != NoTerm: m["result.0"] = res.t
   elif l.resultUsed: failL "only scalar and seq results are supported", n
-  if not l.cur.ensures.cursorIsNil:
+  if l.cur.user:
+    l.vc(p, s[].subst(l.cur.post, m), "ensures", "the postcondition of `" & l.cur.name & "` holds", n)
+  elif not l.cur.ensures.cursorIsNil:
     let goal = s[].subst(s[].parseTerm(l.cur.ensures, l.specScope), m)
     l.vc(p, goal, "ensures", "the contract of `" & l.cur.name & "` holds", n)
 
@@ -1809,7 +2137,10 @@ proc verify(l: var Lg; decl: Cursor; c: Contract) =
         rs[0].env[sp.sym] = z
       for r in rs: next.add r
     paths = next
-  if not c.requires.cursorIsNil:
+  if c.user:
+    let pre = s[].subst(c.pre, l.binding)
+    for q in paths.mitems: l.assume(q, pre)
+  elif not c.requires.cursorIsNil:
     let pre = s[].subst(s[].parseTerm(c.requires, l.specScope), l.binding)
     for q in paths.mitems: l.assume(q, pre)
   for q in paths.mitems:
@@ -1965,16 +2296,17 @@ proc generateLeng*(file: string; checked: var seq[string]): Gen =
   # `.s.nif`, two levels up, says which module that is
   let sfile = parentDir(parentDir(l.dir)) / (name & ".s.nif")
   if not fileExists(sfile): fatal "leng: cannot find " & sfile & " to know `std/system`"
-  let sp = openProgram(sfile, @[])
-  l.sysSuffix = sp.systemSuffix
-  for d in kids(sp.main):
+  l.sg = initGen(sfile, @[], @[""])
+  l.sysSuffix = l.sg.p.systemSuffix
+  for d in kids(l.sg.p.main):
     # the Leng type of a `sink` parameter is the plain type: the declaration
     # says who owns it
     if isRoutineTag(tag(d)) and kids(d).len >= 9:
       let r = asRoutine(d)
       var flags: seq[bool] = @[]
       for prm in kids(r.params): flags.add asLocal(prm).typ.isTag("sink")
-      l.sinks[sp.pool.symString(r.name)] = flags
+      l.sinks[l.sg.p.pool.symString(r.name)] = flags
+      l.sdecls[l.sg.p.pool.symString(r.name)] = d
   l.mainSuffix = name
   if l.sysSuffix.len == 0: fatal "leng: " & sfile & " does not import `std/system`"
   var mine: seq[Cursor] = @[]
@@ -2000,7 +2332,13 @@ proc generateLeng*(file: string; checked: var seq[string]): Gen =
       for j, k in kinds.mpairs:
         if k == pkSeqVal and ok and sinks[j]: k = pkSeqOwn
         if k notin {pkInt, pkSeqVal, pkSeqRef, pkSeqOwn}: ok = false
-      if ok: l.verify(d, Contract(name: rname, kinds: kinds))
+      if ok:
+        var c = Contract(name: rname, kinds: kinds)
+        let sd = l.sdecls.getOrDefault(l.g.p.symName(kid(d, 0).symId))
+        if not sd.cursorIsNil:
+          c.user = l.sg.contractTerms(l.g.s, sd, c.pre, c.post)
+          if c.user: c.loops = l.sg.loopInvariants(l.g.s, sd)
+        l.verify(d, c)
   while l.pending.len > 0:
     let (d, c) = l.pending.pop()
     l.verify(d, c)

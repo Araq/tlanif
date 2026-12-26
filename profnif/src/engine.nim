@@ -798,7 +798,12 @@ proc diseqSplit(e: var Engine; br: var Branch; s: var Store): bool =
     var eq = ge
     eq.steps = @[]
     discard eq.addFact(s, s.mkNot(l2), b2)
-    if not e.closeDiseq(eq, s, a, b, br.names[i]): return false
+    var cl = eq
+    if e.closeDiseq(cl, s, a, b, br.names[i]):
+      eq = cl
+    elif not e.refute(eq, s):
+      # `a == b` may be impossible for another reason
+      return false
     var inner = PStep(kind: skSplit, name: b2, f: l2)
     skolemsIn(s, l2, inner.usesVars)
     inner.branches = @[gt.steps, eq.steps]
