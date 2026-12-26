@@ -105,9 +105,10 @@ free capacity. On exit it is folded back by walking the buffer.
   names that the loop may change have an arbitrary representation, and
   all other memory must come back as it was. This covers everything below
   the `.s.nif`: hexer's inliner (`[]`, `[]=` and `len` are spliced into
-  `isort`), lowering, and the runtime copies Leng makes for `old(s)` in
-  invariants. `examples/isort.nim` takes 24K obligations, 45 s, checked in
-  1 s; `examples/leng/contracts.nim` is smaller.
+  `isort`), and lowering. `examples/isort.nim` takes 177 obligations,
+  under a second. Before nim-lang/nimony#3692, Leng copied `s` at run time
+  for each `old(s)` in an invariant, in every iteration; those copies were
+  checked too, and took 23K obligations and 45 s.
 
 Arithmetic wraps around, as nimony's does: a result is `wrapN(exact)`, and
 the prelude says that this is `exact` when it fits. So only a proof that

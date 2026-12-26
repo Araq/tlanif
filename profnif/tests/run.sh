@@ -426,7 +426,7 @@ if "$NIMONY" c --nimcache:"$WORK/nc-contracts" examples/leng/contracts.nim > "$W
   lgfile=$(lengof contracts)
   lgsuffix=$(basename "$lgfile" .c.nif)
   if bin/profnif "$lgfile" --out:"$WORK/ct" > "$WORK/ct.log" 2>&1 &&
-      grep -q "^profnif: leng: 10 routines" "$WORK/ct.log" &&
+      grep -q "^profnif: leng: .*twice\`body.*zeroAll.*count" "$WORK/ct.log" &&
       bin/profcheck "$lgfile" "$WORK/ct.cert.nif" > "$WORK/ctc.log" 2>&1; then
     echo "ok   leng contracts: $(grep "obligations proved" "$WORK/ct.log" | sed "s/^profnif: //"), checked"
   else

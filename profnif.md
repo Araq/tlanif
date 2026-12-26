@@ -696,12 +696,14 @@ validated on its own (hexer's inliner, lowering, Leng generation).
   where it is assumed; this one makes the user's invariants suffice.
   Havocking once from the entry state instead of at each path of the first
   iteration keeps nested loops linear (the other way ran out of memory).
-- **What Leng adds.** The `old(s)` in an invariant makes Leng copy `s` at
-  run time, in every iteration, and free the copy; the copies are checked
-  like any other code. Generic instances are inlined wherever they land
-  (`len` for `seq[int]` in leanspec's module).
-- **Status.** `examples/isort.nim` is proven on Leng (24K obligations, 45 s,
-  checked in 1 s), and its mutants fail there too; so do the mutants of
+- **What Leng adds.** Until nim-lang/nimony#3692 (filed as #3687), an
+  `old(s)` in an invariant made Leng copy `s` at run time, in every
+  iteration, and free the copy; the copies were checked like any other
+  code. Generic instances are inlined wherever they land (`len` for
+  `seq[int]` in leanspec's module).
+- **Status.** `examples/isort.nim` is proven on Leng (177 obligations,
+  under a second; 23K and 45 s with the copies), and its mutants fail
+  there too; so do the mutants of
   `examples/leng/contracts.nim`. The engine (untrusted) gained a fix: a
   `!=` split whose equal case is impossible for another reason than
   congruence no longer gives up.
